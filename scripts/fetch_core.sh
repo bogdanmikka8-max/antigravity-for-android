@@ -17,11 +17,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="2.43.1"
-EXEC_ID="4643048328658944"
+VERSION="2.41.1"
+EXEC_ID="6030960702128128"
 URL="https://storage.googleapis.com/antigravity-public/antigravity-hub/$VERSION-$EXEC_ID/unsigned/language_server-linux-arm64"
 OUT="app/src/main/assets/runtime/bin/liblanguage_server.so"
 GZ="app/src/main/assets/runtime/bin/engine.gzip"
+EXPECT_SHA="7bfa738dfd21a75dc0d6d822ea016672f39657b176a6654fedc96934c7abd283"
 
 mkdir -p "$(dirname "$OUT")"
 
@@ -40,7 +41,11 @@ chmod +x "$OUT"
 python3 scripts/patch_resolv.py "$OUT"
 
 GOT_SHA=$(sha256sum "$OUT" | cut -d' ' -f1)
-echo "OK: $OUT ($VERSION-$EXEC_ID, sha256=${GOT_SHA:0:16}…)"
+if [ "$GOT_SHA" != "$EXPECT_SHA" ]; then
+  echo "FATAL: patched engine sha256 $GOT_SHA != expected $EXPECT_SHA" >&2
+  exit 1
+fi
+echo "OK: $OUT (sha256 matches the reference: ${EXPECT_SHA:0:16}…)"
 
 # OAuth return deep link: rewrite https://antigravity.google/auth-success -> antigravity://auth-success
 python3 scripts/patch_auth.py "$OUT"

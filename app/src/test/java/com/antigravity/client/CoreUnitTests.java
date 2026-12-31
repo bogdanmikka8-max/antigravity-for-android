@@ -53,4 +53,15 @@ public class CoreUnitTests {
             assertEquals("Replacement must be 8 bytes (2 ARM64 instructions)", 8, repl.length);
         }
     }
+
+    @Test
+    public void semverVersionComparison() {
+        int v100 = SettingsActivity.parseVersionNumber("v1.0");
+        int v101 = SettingsActivity.parseVersionNumber("v1.0.1");
+        int v110 = SettingsActivity.parseVersionNumber("v1.1");
+        int v200 = SettingsActivity.parseVersionNumber("v2.0");
+        assertTrue(v100 < v101);
+        assertTrue(v101 < v110);
+        assertTrue(v110 < v200);
+    }
 }

@@ -141,6 +141,7 @@ public class CoreService extends Service {
             if (waitForPort(60_000)) {
                 Supervisor.setState("engine", "running", "manual restart ok");
                 emit("ready", "http://127.0.0.1:" + HTTP_PORT);
+                bootstrapBaseCliToolsAsync();
                 try {
                     String url = webdeskStart();
                     if (url != null) startForeground(1, buildNotification());
@@ -246,6 +247,7 @@ public class CoreService extends Service {
 
     private void runCore() {
         try {
+            cleanupLegacyFiles();
             emit("installing", "Распаковка движка (первый запуск ~1-2 мин)…");
             installRuntime();
 
@@ -328,6 +330,7 @@ public class CoreService extends Service {
                 Supervisor.event("info", "engine",
                         "engine alive on port " + HTTP_PORT + " — adopted, no restart");
                 emit("ready", "http://127.0.0.1:" + HTTP_PORT);
+                bootstrapBaseCliToolsAsync();
                 try {
                     String url = webdeskStart();
                     if (url != null) startForeground(1, buildNotification());
@@ -493,8 +496,8 @@ public class CoreService extends Service {
         // v40: split engine version vs tools version so APK updates that only
         // change our lightweight tools (pkg/webdesk/curl/agutil) finish in ~1-2s
         // instead of re-decompressing the 246 MB engine.gzip every time.
-        String wantEngine = "2.43.1-patchelf1";
-        String want = "2.43.1-v1";
+        String wantEngine = "2.41.1-patchelf3";
+        String want = "2.41.1-v2";
 
         String curInstalled = readString(marker);
         boolean hasCore = coreFile.isFile() && coreFile.length() > 100_000_000L;
@@ -1091,6 +1094,18 @@ public class CoreService extends Service {
 
     // ------------------------------------------------------------- utilities
 
+    private static volatile boolean agentBusy = false;
+
+    static void updateAgentStatus(boolean busy) {
+        agentBusy = busy;
+        CoreService svc = instance;
+        if (svc == null) return;
+        try {
+            NotificationManager nm = (NotificationManager) svc.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(1, svc.buildNotification());
+        } catch (Exception ignore) {}
+    }
+
     private Notification buildNotification() {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26) {
@@ -1100,14 +1115,12 @@ public class CoreService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, "core")
                 : new Notification.Builder(this);
-        // when webdesk is up, the notification carries the tokened
-        // LAN URL — the fastest way to open the phone workspace from
-        // any browser nearby. Tap->MainActivity (URL copy there).
-        // v37: never call isPortUp() on the main thread inside buildNotification();
-        // read the in-memory Supervisor state instead.
-        String text = isRunning() || "running".equals(Supervisor.comp("engine").state)
-                ? "Работает в фоне • готов к задачам"
-                : "Запуск движка…";
+        // read the in-memory Supervisor state rather than probing ports on the main thread.
+        String text = agentBusy
+                ? "Агент отвечает…"
+                : (isRunning() || "running".equals(Supervisor.comp("engine").state)
+                        ? "Работает в фоне • готов к задачам"
+                        : "Запуск движка…");
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
                 | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
 
@@ -1153,7 +1166,7 @@ public class CoreService extends Service {
      */
     static void notifyAgentResponse() {
         CoreService svc = instance;
-        if (svc == null || MainActivity.isForeground()) return;
+        if (svc == null || MainActivity.isForeground() || !UiPrefs.isAgentNotify(svc)) return;
         long now = System.currentTimeMillis();
         if (now - lastAgentNotifyMs < 10_000L) return;
         lastAgentNotifyMs = now;
@@ -1191,22 +1204,47 @@ public class CoreService extends Service {
      */
     private void bootstrapBaseCliToolsAsync() {
         File marker = new File(getFilesDir(), RUNTIME_DIR + "/.cli_bootstrapped");
-        if (marker.isFile()) return;
+        File gitBin = new File(getFilesDir(), "usr/glibc/bin/git");
+        File pyBin = new File(getFilesDir(), "usr/glibc/bin/python3");
+        if (marker.isFile() && gitBin.isFile() && pyBin.isFile()) return;
         new Thread(() -> {
             try {
                 File pkgBin = new File(getFilesDir(), RUNTIME_DIR + "/bin/pkg");
-                File gitBin = new File(getFilesDir(), "usr/glibc/bin/git");
-                if (!pkgBin.isFile() || gitBin.isFile()) {
+                if (!pkgBin.isFile()) return;
+                if (gitBin.isFile() && pyBin.isFile()) {
                     writeString(marker, "ok");
                     return;
                 }
-                ProcessBuilder pb = new ProcessBuilder(
-                        pkgBin.getAbsolutePath(), "install", "-y", "git", "python");
+                String caBundle = new File(getFilesDir(), RUNTIME_DIR + "/certs/ca-certificates.crt").getAbsolutePath();
+                String pathEnv = new File(getFilesDir(), RUNTIME_DIR + "/bin").getAbsolutePath()
+                        + ":/system/bin:/system/xbin";
+
+                ProcessBuilder up = new ProcessBuilder(pkgBin.getAbsolutePath(), "update");
+                up.directory(getFilesDir());
+                up.environment().put("HOME", getFilesDir().getAbsolutePath());
+                up.environment().put("PATH", pathEnv);
+                up.environment().put("SSL_CERT_FILE", caBundle);
+                up.redirectErrorStream(true);
+                Process upProc = up.start();
+                upProc.waitFor(60, java.util.concurrent.TimeUnit.SECONDS);
+
+                java.util.List<String> cmd = new java.util.ArrayList<>();
+                cmd.add(pkgBin.getAbsolutePath());
+                cmd.add("install");
+                if (!gitBin.isFile()) cmd.add("git");
+                if (!pyBin.isFile()) cmd.add("python");
+                if (cmd.size() <= 2) {
+                    writeString(marker, "ok");
+                    return;
+                }
+                ProcessBuilder pb = new ProcessBuilder(cmd);
                 pb.directory(getFilesDir());
                 pb.environment().put("HOME", getFilesDir().getAbsolutePath());
+                pb.environment().put("PATH", pathEnv);
+                pb.environment().put("SSL_CERT_FILE", caBundle);
                 pb.redirectErrorStream(true);
                 Process p = pb.start();
-                if (p.waitFor(120, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0) {
+                if (p.waitFor(180, java.util.concurrent.TimeUnit.SECONDS) && p.exitValue() == 0) {
                     writeString(marker, "ok");
                     Log.i(TAG, "base CLI tools (git, python) bootstrapped");
                 }
@@ -1214,6 +1252,14 @@ public class CoreService extends Service {
                 Log.w(TAG, "CLI bootstrap skipped: " + e);
             }
         }, "cli-bootstrap").start();
+    }
+
+    private void cleanupLegacyFiles() {
+        try {
+            new File(getCacheDir(), "autotunnel.log").delete();
+            File sp = new File(getApplicationInfo().dataDir, "shared_prefs/account_profiles.xml");
+            if (sp.isFile()) sp.delete();
+        } catch (Exception ignore) {}
     }
 
     /**

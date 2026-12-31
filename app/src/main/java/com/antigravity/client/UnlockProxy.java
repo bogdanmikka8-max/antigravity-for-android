@@ -301,6 +301,7 @@ final class UnlockProxy {
             String ctype = up.getContentType();
             if (ctype == null) ctype = "application/json";
             if (code < 400) {
+                CoreService.updateAgentStatus(true);
                 // happy path: live pipe to the engine (SocketUrlConnection
                 // streams raw; HttpURLConnection path drains whatever it
                 // gives — both without touching the body).
@@ -345,6 +346,7 @@ final class UnlockProxy {
             } catch (Exception ignore) {}
             return false;
         } finally {
+            CoreService.updateAgentStatus(false);
             if (up != null) up.disconnect();
         }
     }

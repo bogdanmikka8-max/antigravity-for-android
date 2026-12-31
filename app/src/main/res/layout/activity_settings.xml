@@ -381,6 +381,52 @@
                         android:background="#2A2D35" />
 
                     <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/settings_switch_agent_notify"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Уведомления о завершении ответа"
+                        android:textColor="#F1F3F4"
+                        android:textSize="14sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Присылает уведомление, когда агент закончил ответ в фоновом или свёрнутом режиме"
+                        android:textColor="#8E9299"
+                        android:textSize="12sp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginTop="12dp"
+                        android:layout_marginBottom="10dp"
+                        android:background="#2A2D35" />
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/settings_switch_agent_notify"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Уведомления о готовности ответа"
+                        android:textColor="#F1F3F4"
+                        android:textSize="14sp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Присылает пуш-уведомление, когда агент завершил ответ, пока приложение свёрнуто"
+                        android:textColor="#8E9299"
+                        android:textSize="12sp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginTop="12dp"
+                        android:layout_marginBottom="10dp"
+                        android:background="#2A2D35" />
+
+                    <androidx.appcompat.widget.SwitchCompat
                         android:id="@+id/settings_switch_boot"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"

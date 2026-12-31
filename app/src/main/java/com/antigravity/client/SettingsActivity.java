@@ -60,6 +60,7 @@ public class SettingsActivity extends AppCompatActivity {
     private SwitchCompat switchRamSaver;
     private SwitchCompat switchHostMode;
     private SwitchCompat switchSmartWakeLock;
+    private SwitchCompat switchAgentNotify;
     private SwitchCompat switchRegion;
     private TextView regionStatus;
     private SwitchCompat switchUnlock;
@@ -95,6 +96,7 @@ public class SettingsActivity extends AppCompatActivity {
         switchRamSaver = findViewById(R.id.settings_switch_ram_saver);
         switchHostMode = findViewById(R.id.settings_switch_host_mode);
         switchSmartWakeLock = findViewById(R.id.settings_switch_smart_wakelock);
+        switchAgentNotify = findViewById(R.id.settings_switch_agent_notify);
         switchRegion = findViewById(R.id.settings_switch_region);
         regionStatus = findViewById(R.id.settings_region_status);
         switchUnlock = findViewById(R.id.settings_switch_unlock);
@@ -201,6 +203,15 @@ public class SettingsActivity extends AppCompatActivity {
                     Toast.LENGTH_SHORT).show();
         });
 
+        switchAgentNotify.setChecked(UiPrefs.isAgentNotify(this));
+        switchAgentNotify.setOnCheckedChangeListener((btn, checked) -> {
+            UiPrefs.setAgentNotify(this, checked);
+            Toast.makeText(this,
+                    checked ? "Уведомления о задачах включены"
+                            : "Уведомления о задачах выключены",
+                    Toast.LENGTH_SHORT).show();
+        });
+
         switchRegion.setChecked(RegionPatch.isEnabled(this));
         switchRegion.setOnCheckedChangeListener((btn, checked) -> {
             RegionPatch.setEnabled(this, checked);
@@ -261,7 +272,7 @@ public class SettingsActivity extends AppCompatActivity {
         StringBuilder sb = new StringBuilder();
         sb.append(Supervisor.diagText().trim()).append("\n");
         sb.append("runtime: ").append(readRuntimeVersion()).append("\n");
-        sb.append("relay: ").append(ConnectRelay.status()).append("\n");
+        sb.append("cli: ").append(readCliSummary()).append("\n");
         sb.append("unlock: ").append(UnlockProxySettings.isEnabled(this)
                 ? UnlockProxy.status() : "выключен").append("\n");
         List<String> pkgs = listInstalledPkgs();
@@ -507,15 +518,16 @@ public class SettingsActivity extends AppCompatActivity {
                     }
                 }
                 int remoteVer = parseVersionNumber(tag);
+                int localVer = parseVersionNumber(appVersionName);
                 runOnUiThread(() -> {
-                    if (remoteVer > appVersionCode) {
+                    if (remoteVer > localVer) {
                         updateStatus.setText("Доступно обновление: " + tag
-                                + " (установлена v" + appVersionCode + ").");
+                                + " (установлена v" + appVersionName + ").");
                         installUpdateBtn.setVisibility(latestApkUrl != null
                                 ? android.view.View.VISIBLE : android.view.View.GONE);
                     } else if (remoteVer > 0) {
                         updateStatus.setText("Установлена актуальная версия (v"
-                                + appVersionCode + ", последний релиз: " + tag + ").");
+                                + appVersionName + ", последний релиз: " + tag + ").");
                         installUpdateBtn.setVisibility(android.view.View.GONE);
                     } else {
                         updateStatus.setText("Последний релиз: " + tag);
@@ -540,7 +552,11 @@ public class SettingsActivity extends AppCompatActivity {
             try {
                 Proxy relayProxy = new Proxy(Proxy.Type.HTTP,
                         new InetSocketAddress("127.0.0.1", CoreService.RELAY_UI_PORT));
-                File dir = new File(getCacheDir(), "update");
+                File dir = ScratchRedirect.hasAccess(this)
+                        ? android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS)
+                        : new File(getCacheDir(), "update");
+                if (dir == null) dir = new File(getCacheDir(), "update");
                 //noinspection ResultOfMethodCallIgnored
                 dir.mkdirs();
                 File apk = new File(dir, "Antigravity.apk");
@@ -577,7 +593,7 @@ public class SettingsActivity extends AppCompatActivity {
                 }
                 runOnUiThread(() -> {
                     installUpdateBtn.setEnabled(true);
-                    updateStatus.setText("Проверка пройдена ✓ Запускаю установщик…");
+                    updateStatus.setText("APK сохранён: " + apk.getAbsolutePath());
                     launchApkInstaller(apk);
                 });
             } catch (Exception e) {
@@ -641,7 +657,7 @@ public class SettingsActivity extends AppCompatActivity {
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(i);
         } catch (Exception e) {
-            Toast.makeText(this, "Не удалось открыть установщик: " + e.getMessage(),
+            Toast.makeText(this, "Откройте Antigravity.apk в «Загрузках» через Файлы",
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -652,7 +668,7 @@ public class SettingsActivity extends AppCompatActivity {
         return sb.toString();
     }
 
-    private static int parseVersionNumber(String tag) {
+    static int parseVersionNumber(String tag) {
         if (tag == null) return 0;
         String clean = tag.replaceFirst("^[a-zA-Z-]+", "");
         String[] parts = clean.split("\\.");
@@ -660,7 +676,10 @@ public class SettingsActivity extends AppCompatActivity {
             try {
                 int major = Integer.parseInt(parts[0].replaceAll("\\D", ""));
                 int minor = Integer.parseInt(parts[1].replaceAll("\\D", ""));
-                return major * 100 + minor;
+                int patch = parts.length >= 3 && !parts[2].replaceAll("\\D", "").isEmpty()
+                        ? Integer.parseInt(parts[2].replaceAll("\\D", ""))
+                        : 0;
+                return major * 10000 + minor * 100 + patch;
             } catch (Exception ignore) {}
         }
         Matcher m = Pattern.compile("(\\d+)").matcher(tag);
@@ -669,6 +688,17 @@ public class SettingsActivity extends AppCompatActivity {
             try { last = Integer.parseInt(m.group(1)); } catch (Exception ignore) {}
         }
         return last;
+    }
+
+    private String readCliSummary() {
+        java.util.List<String> ok = new java.util.ArrayList<>();
+        File bin = new File(getFilesDir(), CoreService.RUNTIME_DIR + "/bin");
+        if (new File(bin, "rg").exists()) ok.add("rg");
+        if (new File(bin, "jq").exists()) ok.add("jq");
+        if (new File(getFilesDir(), "usr/glibc/bin/git").isFile()) ok.add("git");
+        if (new File(getFilesDir(), "usr/glibc/bin/python3").isFile()) ok.add("python");
+        boolean bootstrapped = new File(getFilesDir(), CoreService.RUNTIME_DIR + "/.cli_bootstrapped").isFile();
+        return String.join(", ", ok) + (bootstrapped ? " ✓" : " (идёт доустановка)");
     }
 
     private void openWebdesk() {
