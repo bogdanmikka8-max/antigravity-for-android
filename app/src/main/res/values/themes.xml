@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Antigravity" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:statusBarColor">#131313</item>
+        <item name="android:navigationBarColor">#131313</item>
+        <item name="android:windowBackground">#131313</item>
+        <item name="colorPrimary">#8AB4F8</item>
+        <item name="colorOnPrimary">#131313</item>
+        <item name="colorSecondary">#8AB4F8</item>
+        <item name="android:colorAccent">#8AB4F8</item>
+    </style>
+</resources>

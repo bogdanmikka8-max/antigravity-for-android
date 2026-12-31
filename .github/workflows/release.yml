@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'android-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;34.0.0" > /dev/null
+
+      - name: Install patchelf and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf qemu-user gcc-aarch64-linux-gnu
+
+      - name: Fetch and patch language_server
+        run: scripts/fetch_core.sh
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: false
+
+      - name: Build exe toolchain helpers
+        run: scripts/build_tools.sh
+
+      - name: Patch glibc runtime paths
+        run: python3 scripts/patch_glibc_paths.py
+
+      - name: Smoke-test direct-exec patched language_server
+        run: |
+          set -euo pipefail
+          chmod +x app/src/main/assets/runtime/lib/ld-linux-aarch64.so.1
+          sudo mkdir -p /data/data/com.antigravity.client/files/runtime /data/data/com.antigravity.client/files/usr/glibc/etc
+          sudo ln -sfn "$PWD/app/src/main/assets/runtime/lib" /data/data/com.antigravity.client/files/runtime/lib
+          sudo ln -sfn /data/data/com.antigravity.client/files/usr/glibc /data/data/com.antigravity.client/env
+          TMPBIN="$(mktemp -d)"
+          mkdir -p "$TMPBIN/bin"
+          ln -sfn "$PWD/app/src/main/assets/runtime/lib" "$TMPBIN/lib"
+          gzip -dc app/src/main/assets/runtime/bin/engine.gzip > "$TMPBIN/bin/liblanguage_server.so"
+          chmod +x "$TMPBIN/bin/liblanguage_server.so"
+          QEMU="$(command -v qemu-aarch64 || command -v qemu-aarch64-static)"
+          OUT="$("$QEMU" "$TMPBIN/bin/liblanguage_server.so" --help 2>&1 || true)"
+          echo "$OUT" | head -n 15
+          echo "$OUT" | grep -q "SIGILL handler active"
+          echo "$OUT" | grep -q "Usage of"
+          rm -rf "$TMPBIN"
+
+      - name: Run Android unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Run Go tool tests
+        run: |
+          (cd tools/pkg && go test ./...)
+          (cd tools/webdesk && go test ./...)
+          (cd tools/curl && go test ./...)
+          (cd tools/agutil && go test ./...)
+
+      # v4 signature (.idsig) so incremental installs via adb work.
+      # The runner ships apksigner as a wrapper script (no jar at the
+      # lib/ path), so locate the jar and fall back to the wrapper.
+      - name: Sign APK with v4 (idsig)
+        run: |
+          set -eu
+          APKSIGNER_JAR="$(find "$ANDROID_HOME/build-tools" -name apksigner.jar | head -1 || true)"
+          if [ -n "$APKSIGNER_JAR" ] && [ -f "$APKSIGNER_JAR" ]; then
+            java -jar "$APKSIGNER_JAR" sign \
+              --ks keystore/antigravity.jks \
+              --ks-pass pass:antigravity --key-pass pass:antigravity \
+              --ks-key-alias antigravity \
+              --v1-signing-enabled false --v2-signing-enabled true \
+              --v3-signing-enabled true --v4-signing-enabled true \
+              --out Antigravity.apk \
+              app/build/outputs/apk/release/app-release.apk
+          else
+            "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
+              --ks keystore/antigravity.jks \
+              --ks-pass pass:antigravity --key-pass pass:antigravity \
+              --ks-key-alias antigravity \
+              --v1-signing-enabled false --v2-signing-enabled true \
+              --v3-signing-enabled true --v4-signing-enabled true \
+              --out Antigravity.apk \
+              app/build/outputs/apk/release/app-release.apk
+          fi
+
+      - name: Checksums
+        run: |
+          sha256sum Antigravity.apk Antigravity.apk.idsig > SHA256SUMS
+
+      - name: Prepare release notes
+        run: |
+          NOTES="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ -f "$NOTES" ]; then
+            cp "$NOTES" RELEASE_NOTES.md
+          else
+            printf "Релиз %s\n" "${GITHUB_REF_NAME}" > RELEASE_NOTES.md
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: RELEASE_NOTES.md
+          files: |
+            Antigravity.apk
+            Antigravity.apk.idsig
+            SHA256SUMS

@@ -1,0 +1,112 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: false
+      - name: go vet
+        run: |
+          cd tools/pkg && go vet ./... && cd ../..
+          cd tools/webdesk && go vet ./... && cd ../..
+          cd tools/dev && go vet ./... && cd ../..
+          cd tools/exeinfo && go vet ./... && cd ../..
+          cd tools/fetchpack && go vet ./... && cd ../..
+          cd tools/curl && go vet ./... && cd ../..
+          cd tools/awk && go vet ./... && cd ../..
+          cd tools/agutil && go vet ./... && cd ../..
+      - name: go test
+        run: |
+          cd tools/pkg && go test ./...
+          cd ../webdesk && go test ./...
+          cd ../curl && go test ./...
+          cd ../agutil && go test ./...
+
+  build:
+    needs: [test-go]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ubuntu-latest runners ship a preinstalled Android SDK (platform 35
+      # included) under ANDROID_HOME. sdkmanager is not on PATH — use the
+      # full path.
+      - name: Accept Android SDK licenses
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;34.0.0" > /dev/null
+
+      - name: Install patchelf and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf qemu-user gcc-aarch64-linux-gnu
+
+      - name: Fetch and patch language_server 2.43.1
+        run: scripts/fetch_core.sh
+
+      # cross-build the exe-toolchain helpers (exeinfo, fetchpack, pkg,
+      # webdesk, dev) as static arm64 binaries. setup-go provides the
+      # compiler; the built binaries land in assets like bash/busybox do.
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: false
+
+      - name: Build exe toolchain helpers
+        run: scripts/build_tools.sh
+
+      # rewrite the hardwired termux-glibc absolute paths in the
+      # bundled runtime libs to cwd-relative ones (same byte length),
+      # enabling the pkg ecosystem (git/python/node/…) on-device.
+      - name: Patch glibc runtime paths
+        run: python3 scripts/patch_glibc_paths.py
+
+      - name: Smoke-test direct-exec patched language_server
+        run: |
+          set -euo pipefail
+          chmod +x app/src/main/assets/runtime/lib/ld-linux-aarch64.so.1
+          sudo mkdir -p /data/data/com.antigravity.client/files/runtime /data/data/com.antigravity.client/files/usr/glibc/etc
+          sudo ln -sfn "$PWD/app/src/main/assets/runtime/lib" /data/data/com.antigravity.client/files/runtime/lib
+          sudo ln -sfn /data/data/com.antigravity.client/files/usr/glibc /data/data/com.antigravity.client/env
+          TMPBIN="$(mktemp -d)"
+          mkdir -p "$TMPBIN/bin"
+          ln -sfn "$PWD/app/src/main/assets/runtime/lib" "$TMPBIN/lib"
+          gzip -dc app/src/main/assets/runtime/bin/engine.gzip > "$TMPBIN/bin/liblanguage_server.so"
+          chmod +x "$TMPBIN/bin/liblanguage_server.so"
+          QEMU="$(command -v qemu-aarch64 || command -v qemu-aarch64-static)"
+          OUT="$("$QEMU" "$TMPBIN/bin/liblanguage_server.so" --help 2>&1 || true)"
+          echo "$OUT" | head -n 15
+          echo "$OUT" | grep -q "SIGILL handler active"
+          echo "$OUT" | grep -q "Usage of"
+          rm -rf "$TMPBIN"
+
+      - name: Run Android unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Antigravity-APK
+          path: app/build/outputs/apk/release/app-release.apk

@@ -1,0 +1,14 @@
+#!/system/bin/sh
+# bin/gofmt — formats Go sources; installs the toolchain on first use
+# (same mechanism as bin/go) and execs the real gofmt from it.
+set -eu
+ROOT="${HOME:-/data/local/tmp}/.local"
+GOROOT="$ROOT/go"
+REAL="$GOROOT/bin/gofmt"
+if [ ! -x "$REAL" ]; then
+    # run bin/go once to trigger the shared toolchain install
+    HERE="$(cd "$(dirname "$0")" && pwd)"
+    "$HERE/go" version >/dev/null 2>&1 || {
+        echo "gofmt: toolchain install failed" >&2; exit 127; }
+fi
+exec "$REAL" "$@"

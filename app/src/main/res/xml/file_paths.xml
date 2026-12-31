@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Cache: files staged for the WebView file chooser (picked photos). -->
+    <cache-path name="picker" path="." />
+    <!-- Workspace: user-imported files, shared when the UI needs a
+         content:// URI for an engine-produced artifact. -->
+    <files-path name="workspace" path="workspace/" />
+</paths>

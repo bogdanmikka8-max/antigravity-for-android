@@ -1,0 +1,50 @@
+#!/system/bin/sh
+# Antigravity URL opener shim (xdg-open / open / chrome / sensible-browser).
+# Dispatches OAuth & external URLs to OpenUrlWatcher via stdout, DevBridge,
+# $FILES_DIR/.open_url_queue, and ACTION_OPEN_URL broadcast.
+
+unset LD_PRELOAD
+unset LD_LIBRARY_PATH
+
+RBIN="$(cd "$(dirname "$0")" && pwd)"
+FILES_DIR="$(cd "$RBIN/../.." && pwd)"
+URL=""
+
+for arg in "$@"; do
+  case "$arg" in
+    http://*|https://*)
+      URL="$arg"
+      break
+      ;;
+  esac
+done
+
+if [ -z "$URL" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      -*|"")
+        ;;
+      *)
+        URL="$arg"
+        break
+        ;;
+    esac
+  done
+fi
+
+[ -z "$URL" ] && exit 0
+
+echo "AGY_OPEN_URL=$URL"
+echo "ANTIGRAVITY_OPEN_URL: $URL"
+
+printf '%s\n' "$URL" >> "$FILES_DIR/.open_url_queue" 2>/dev/null || true
+
+if [ -x "$RBIN/dev" ]; then
+  "$RBIN/dev" open-url "$URL" >/dev/null 2>&1 || true
+fi
+
+if [ -x /system/bin/am ]; then
+  /system/bin/am broadcast -a com.antigravity.client.ACTION_OPEN_URL -p com.antigravity.client --es url "$URL" >/dev/null 2>&1 || true
+fi
+
+exit 0

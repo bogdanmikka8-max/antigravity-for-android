@@ -1,0 +1,24 @@
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+app/src/main/assets/runtime/bin/liblanguage_server.so
+# compiled Go binaries — built by scripts/build_tools.sh, never committed
+tools/pkg/pkg
+tools/webdesk/webdesk
+tools/dev/dev
+tools/exeinfo/exeinfo
+tools/fetchpack/fetchpack
+# Go tool binaries are rebuilt by CI (scripts/build_tools.sh) — not stored
+app/src/main/assets/runtime/bin/pkg
+app/src/main/assets/runtime/bin/webdesk
+app/src/main/assets/runtime/bin/dev
+app/src/main/assets/runtime/bin/exeinfo
+app/src/main/assets/runtime/bin/fetchpack
+app/src/main/assets/runtime/bin/curl
+app/src/main/assets/runtime/bin/awk

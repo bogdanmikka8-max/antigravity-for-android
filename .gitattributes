@@ -1,0 +1,19 @@
+# Binaries stay binaries (no eol mangling); text everywhere else.
+* text=auto eol=lf
+*.png binary
+*.jks binary
+*.jar binary
+*.so binary
+*.gz binary
+*.crt binary
+*.pem binary
+app/src/main/assets/runtime/bin/bash binary
+app/src/main/assets/runtime/bin/busybox binary
+app/src/main/assets/runtime/bin/go binary
+app/src/main/assets/runtime/bin/gofmt binary
+app/src/main/assets/runtime/bin/mkexe binary
+app/src/main/assets/runtime/bin/ld-linux-aarch64.so.1 binary
+app/src/main/assets/runtime/bin/libloader.so binary
+app/src/main/assets/runtime/bin/rish binary
+app/src/main/assets/runtime/lib/* binary
+app/src/main/assets/runtime/proxy/* binary

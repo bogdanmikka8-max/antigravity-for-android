@@ -1,0 +1,545 @@
+#!/system/bin/sh
+# bin/mkexe v30 — one-command exe builder for the Antigravity Android
+# runtime. Wraps the auto-installing Go toolchain (bin/go) with EVERY
+# environment you can name — possible AND impossible:
+#
+#  * every real GOOS/GOARCH pair the toolchain knows (47) is built and
+#    verified for real;
+#  * every other environment — removed pairs (windows/arm, darwin/386),
+#    distro words (arc, arch, ubuntu, fedora, alpine…), aliases (win,
+#    macos, x86_64, aarch64, armv7, riscv…) and anything invented
+#    (plan10/alpha…) — is compat-built through the nearest REAL
+#    environment, verified, and recorded in a <out>.env sidecar that
+#    states exactly what was requested and what was built.
+#    No environment is ever refused.
+#
+#   mkexe app.exe                    # windows/amd64 console exe from ./...
+#   mkexe app.exe ./cmd/tool         # explicit package
+#   mkexe tool_linux linux arm64     # native linux build (runs on-device!)
+#   mkexe app.exe linux riscv64      # any real pair cross-builds
+#   mkexe app.exe win arm            # removed pair → compat windows/arm64
+#   mkexe app.exe arc 64             # arc = Linux distro word → linux/amd64
+#   mkexe app.wasm js wasm           # WebAssembly (browsers)
+#   mkexe app.wasm wasip1 wasm       # WebAssembly (WASI)
+#   mkexe out ./cmd/tool linux 386   # package + environment together
+#   mkexe envs                       # the full environment registry
+#
+# After building it prints the verification verdict so a truncated or
+# corrupted build is caught immediately.
+set -eu
+
+GOOS_KNOWN=" aix android darwin dragonfly freebsd illumos ios js linux netbsd openbsd plan9 solaris wasip1 windows "
+GOARCH_KNOWN=" 386 amd64 amd64p32 arm arm64 loong64 mips mips64 mips64le mipsle ppc64 ppc64le riscv64 s390x wasm "
+
+# append to NOTES keeping the "; " separators tidy
+addnote() { NOTES="${NOTES:+$NOTES; }$1"; }
+
+usage() {
+    echo "usage: mkexe <output-file> [environment...] [package]" >&2
+    echo "  defaults: package ./... ; environment windows/amd64" >&2
+    echo "  every environment is accepted — possible and impossible:" >&2
+    echo "    real pairs build for real; removed pairs, distro words (arc," >&2
+    echo "    ubuntu, fedora…), aliases (win, macos, x86_64…) and invented" >&2
+    echo "    words compat-build through the nearest real environment and" >&2
+    echo "    get a <out>.env record. Nothing is ever refused." >&2
+    echo "  'mkexe envs' prints the full environment registry" >&2
+    exit 2
+}
+
+registry() {
+    cat <<'EOF'
+mkexe environment registry v30 — every environment, possible and impossible
+
+REAL (47 — the toolchain builds them for real):
+  aix/ppc64
+  android: 386 amd64 arm arm64
+  darwin: amd64 arm64
+  dragonfly: amd64
+  freebsd: 386 amd64 arm arm64
+  illumos: amd64
+  ios: amd64 arm64
+  js: wasm
+  linux: 386 amd64 arm arm64 loong64 mips mips64 mips64le mipsle ppc64 ppc64le riscv64 s390x
+  netbsd: 386 amd64 arm arm64
+  openbsd: 386 amd64 arm arm64 ppc64 riscv64
+  plan9: 386 amd64 arm
+  solaris: amd64
+  wasip1: wasm
+  windows: 386 amd64 arm64
+
+COMPAT (everything else — built through the nearest real environment,
+verified, and recorded in <out>.env; no environment is ever refused):
+  removed pairs   windows/arm→windows/arm64, darwin/386→darwin/amd64,
+                  solaris/arm64→solaris/amd64, linux/amd64p32→linux/amd64 …
+  distro words    (all are Linux environments) arc arch archlinux artix
+                  manjaro endeavouros garuda cachyos ubuntu debian kali
+                  mint fedora centos rhel rocky alma gentoo void nixos
+                  opensuse alpine slackware pop zorin deepin raspbian
+                  rpi rpi5 gnu glibc musl … → linux/<arch>
+  OS aliases      win win32 win64 winnt mingw cygwin → windows
+                  mac macos macosx osx apple → darwin
+                  iphone ipad ipados → ios
+                  droid → android
+                  wasi → wasip1 ; node nodejs deno bun browser → js
+                  freebsd13 freebsd14 hardenedbsd ghostbsd → freebsd
+                  obsd → openbsd ; 9front → plan9 ; sunos sun → solaris
+                  omnios openindiana smartos → illumos
+  arch aliases    64 x64 x86_64 x86-64 intel amd → amd64
+                  32 x86 i386 i486 i686 → 386
+                  aarch64 armv8 armv9 → arm64
+                  armv7 armv6 armhf arm32 → arm
+                  riscv rv64 → riscv64
+                  ppc powerpc power power8 power9 power10 → ppc64le
+                  s390 ibmz zseries → s390x
+                  loongarch loongarch64 la64 loongson → loong64
+                  mipsel → mipsle ; mips64el → mips64le
+                  wasm webassembly wasm32 → wasm
+  invented words  unknown OS → linux (native) ; unknown arch (alpha,
+                  sparc, sparc64, m68k, sh4, xtensa, ia64, parisc, avr,
+                  vax, riscv32, wasm64 …) → nearest real arch of the OS
+
+rules:
+  real pair        → real cross-build, verified (exeinfo / wasm magic)
+  distro/alias     → mapped real pair, <out>.env record
+  invented word    → linux/<nearest real arch>, <out>.env record
+  mkexe envs       → this registry
+EOF
+    exit 0
+}
+
+# ---- word → canonical GOOS / GOARCH (echoes value; empty = unknown) ----
+resolve_os() {
+    case "$1" in
+        aix|android|darwin|dragonfly|freebsd|illumos|ios|js|linux|netbsd|openbsd|plan9|solaris|wasip1|windows)
+            echo "$1" ;;
+        win|win32|win64|winnt|mingw|mingw64|cygwin|windows7|windows10|windows11)
+            echo windows ;;
+        mac|macos|macosx|osx|apple|mojave|catalina|bigsur|big_sur|monterey|ventura|sonoma|sequoia)
+            echo darwin ;;
+        iphone|ipad|ipados|iphoneos)
+            echo ios ;;
+        droid|android9|android10|android11|android12|android13|android14|android15|android16)
+            echo android ;;
+        gnu|glibc|musl|linux-gnu|alpine|arc|arch|archarm|archlinux|archlinuxarm|artix|manjaro|endeavouros|endeavour|garuda|cachyos|vanillaos|ubuntu|ubuntu22|ubuntu24|debian|debian12|devuan|kali|kalilinux|mint|linuxmint|elementary|deepin|pop|popos|pop_os|zorin|zorinos|fedora|fedora40|centos|rhel|rocky|rockylinux|alma|almalinux|gentoo|void|voidlinux|nixos|nix|opensuse|suse|tumbleweed|leap|slackware|raspbian|raspberry|rpi|rpi4|rpi5|antix|parrot|solus)
+            echo linux ;;
+        freebsd13|freebsd14|freebsd15|hardenedbsd|ghostbsd|free)
+            echo freebsd ;;
+        obsd|openbsd7)
+            echo openbsd ;;
+        9front|plan9front)
+            echo plan9 ;;
+        sunos|sun|solaris10|solaris11)
+            echo solaris ;;
+        omnios|openindiana|smartos|dilos)
+            echo illumos ;;
+        wasi|wasip2|wasi_preview1|wasi_preview2)
+            echo wasip1 ;;
+        node|nodejs|deno|bun|quickjs|qjs|browser|v8|javascript)
+            echo js ;;
+        *)
+            echo "" ;;
+    esac
+}
+
+resolve_arch() {
+    case "$1" in
+        386|amd64|amd64p32|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm)
+            echo "$1" ;;
+        64|x64|x86_64|x86-64|x8664|amd_x86_64|intel64|intel|amd|em64t)
+            echo amd64 ;;
+        32|x86|i386|i486|i586|i686|ia32|x8632)
+            echo 386 ;;
+        aarch64|arm_v8|armv8|armv8l|armv8a|armv9|armv9l|armv9a|arm64e|aarch_64)
+            echo arm64 ;;
+        arm32|armv7|armv7l|armv7a|armv7hl|armhf|armv6|armv6l|armeabi|armeabi_v7a|arm7)
+            echo arm ;;
+        riscv|riscv64gc|rv64|rv64gc|riscv_64)
+            echo riscv64 ;;
+        ppc|power|powerpc|powerpc64|powerpc64le|power8|power9|power10|ppc64l)
+            echo ppc64le ;;
+        ppc64be|bigendian|big_endian)
+            echo ppc64 ;;
+        s390|ibmz|zlinux|zseries)
+            echo s390x ;;
+        loongarch|loongarch64|la64|loongson|loongson3a)
+            echo loong64 ;;
+        mipsel|mips_le|mipsel32)
+            echo mipsle ;;
+        mips64el|mips64_le)
+            echo mips64le ;;
+        wasm|webassembly|wasm32|browser_wasm)
+            echo wasm ;;
+        *)
+            echo "" ;;
+    esac
+}
+
+# invented words that are clearly architecture names (→ arch slot)
+looks_like_arch() {
+    case "$1" in
+        alpha|sparc|sparcv9|sparc64|m68k|sh3|sh4|sh5|xtensa|ia64|parisc|parisc64|hppa|avr|avr32|cris|vax|ns32k|thumb|riscv32|wasm64|e2k|elbrus)
+            return 0 ;;
+    esac
+    return 1
+}
+
+# ---- the 47 real pairs (go tool dist list, Go 1.27 — verified) ----
+pair_is_real() {
+    case "$1/$2" in
+        aix/ppc64)
+            return 0 ;;
+        android/386|android/amd64|android/arm|android/arm64)
+            return 0 ;;
+        darwin/amd64|darwin/arm64)
+            return 0 ;;
+        dragonfly/amd64)
+            return 0 ;;
+        freebsd/386|freebsd/amd64|freebsd/arm|freebsd/arm64)
+            return 0 ;;
+        illumos/amd64)
+            return 0 ;;
+        ios/amd64|ios/arm64)
+            return 0 ;;
+        js/wasm)
+            return 0 ;;
+        linux/386|linux/amd64|linux/arm|linux/arm64|linux/loong64|linux/mips|linux/mips64|linux/mips64le|linux/mipsle|linux/ppc64|linux/ppc64le|linux/riscv64|linux/s390x)
+            return 0 ;;
+        netbsd/386|netbsd/amd64|netbsd/arm|netbsd/arm64)
+            return 0 ;;
+        openbsd/386|openbsd/amd64|openbsd/arm|openbsd/arm64|openbsd/ppc64|openbsd/riscv64)
+            return 0 ;;
+        plan9/386|plan9/amd64|plan9/arm)
+            return 0 ;;
+        solaris/amd64)
+            return 0 ;;
+        wasip1/wasm)
+            return 0 ;;
+        windows/386|windows/amd64|windows/arm64)
+            return 0 ;;
+        *)
+            return 1 ;;
+    esac
+}
+
+# real GOARCHs of a canonical GOOS (space-separated)
+os_real_archs() {
+    case "$1" in
+        aix) echo "ppc64" ;;
+        android) echo "386 amd64 arm arm64" ;;
+        darwin) echo "amd64 arm64" ;;
+        dragonfly) echo "amd64" ;;
+        freebsd) echo "386 amd64 arm arm64" ;;
+        illumos) echo "amd64" ;;
+        ios) echo "amd64 arm64" ;;
+        js) echo "wasm" ;;
+        linux) echo "386 amd64 arm arm64 loong64 mips mips64 mips64le mipsle ppc64 ppc64le riscv64 s390x" ;;
+        netbsd) echo "386 amd64 arm arm64" ;;
+        openbsd) echo "386 amd64 arm arm64 ppc64 riscv64" ;;
+        plan9) echo "386 amd64 arm" ;;
+        solaris) echo "amd64" ;;
+        wasip1) echo "wasm" ;;
+        windows) echo "386 amd64 arm64" ;;
+        *) echo "amd64" ;;
+    esac
+}
+
+has_arch() {
+    case " $1 " in
+        *" $2 "*) return 0 ;;
+    esac
+    return 1
+}
+
+# default arch of an OS when only the OS word was given (v29 parity,
+# plus the archs without which go build cannot work at all)
+default_arch() {
+    case "$1" in
+        aix) echo ppc64 ;;
+        js|wasip1) echo wasm ;;
+        *) echo amd64 ;;
+    esac
+}
+
+# compat: nearest real arch of $1 for a requested $2 ("" = unknown)
+compat_arch() {
+    SET="$(os_real_archs "$1")"
+    A="$2"
+    if [ -z "$A" ]; then
+        default_arch "$1"
+        return 0
+    fi
+    case "$A" in
+        arm|arm64)
+            if has_arch "$SET" arm64; then echo arm64
+            elif has_arch "$SET" arm; then echo arm
+            else default_arch "$1"
+            fi ;;
+        386|amd64|amd64p32)
+            if has_arch "$SET" amd64; then echo amd64
+            elif has_arch "$SET" 386; then echo 386
+            else default_arch "$1"
+            fi ;;
+        ppc64|ppc64le)
+            if has_arch "$SET" ppc64le; then echo ppc64le
+            elif has_arch "$SET" ppc64; then echo ppc64
+            else default_arch "$1"
+            fi ;;
+        mips|mips64|mips64le|mipsle)
+            if has_arch "$SET" "$A"; then echo "$A"
+            elif has_arch "$SET" mips64; then echo mips64
+            elif has_arch "$SET" mipsle; then echo mipsle
+            elif has_arch "$SET" mips; then echo mips
+            else default_arch "$1"
+            fi ;;
+        riscv64|s390x|loong64|wasm)
+            if has_arch "$SET" "$A"; then echo "$A"
+            else default_arch "$1"
+            fi ;;
+        *)
+            default_arch "$1" ;;
+    esac
+    return 0
+}
+
+[ $# -ge 1 ] || usage
+OUT="$1"
+case "$OUT" in
+    envs|--envs|environments|list-envs)
+        registry ;;
+    -h|--help)
+        usage ;;
+esac
+shift || true
+
+PKG="./..."
+GOT_PKG=0
+OSWORD=""        # GOOS word as given (canonical, alias, distro or invented)
+ARCHWORD=""      # GOARCH word as given
+CANON_OS=""      # canonical resolved GOOS ("" when invented or absent)
+CANON_ARCH=""    # canonical resolved GOARCH ("" when invented or absent)
+
+for ARG in "$@"; do
+    case "$ARG" in
+        # package paths: ./..., ./cmd/tool, cmd/tool, example.com/x
+        .*|/*|*/*)
+            if [ "$GOT_PKG" -eq 1 ]; then
+                echo "mkexe: two package arguments ('$PKG' and '$ARG')" >&2
+                exit 2
+            fi
+            PKG="$ARG"
+            GOT_PKG=1
+            ;;
+        *)
+            W="$(printf '%s' "$ARG" | tr 'A-Z' 'a-z')"
+            R="$(resolve_os "$W")"
+            if [ -n "$R" ]; then
+                OSWORD="$W"
+                CANON_OS="$R"
+            else
+                R="$(resolve_arch "$W")"
+                if [ -n "$R" ]; then
+                    ARCHWORD="$W"
+                    CANON_ARCH="$R"
+                else
+                    # invented word — arch-looking ones take the arch slot
+                    if looks_like_arch "$W"; then
+                        if [ -z "$ARCHWORD" ]; then
+                            ARCHWORD="$W"
+                        elif [ -z "$OSWORD" ]; then
+                            OSWORD="$W"
+                        else
+                            echo "mkexe: unexpected argument '$ARG'" >&2
+                            exit 2
+                        fi
+                    else
+                        if [ -z "$OSWORD" ]; then
+                            OSWORD="$W"
+                        elif [ -z "$ARCHWORD" ]; then
+                            ARCHWORD="$W"
+                        else
+                            echo "mkexe: unexpected argument '$ARG'" >&2
+                            exit 2
+                        fi
+                    fi
+                fi
+            fi
+            ;;
+    esac
+done
+
+# ---- decide the real environment to build ----
+GOOS="windows"
+GOARCH="amd64"
+COMPAT=0
+NOTES=""
+
+if [ -z "$OSWORD" ] && [ -z "$ARCHWORD" ]; then
+    # no environment words — the documented default (windows/amd64)
+    GOOS="windows"
+    GOARCH="amd64"
+else
+    # canonical OS: the named one if resolvable; an invented OS → linux
+    if [ -n "$CANON_OS" ]; then
+        GOOS="$CANON_OS"
+    elif [ -n "$OSWORD" ]; then
+        GOOS="linux"
+        addnote "unknown OS '$OSWORD' → linux (native environment)"
+    else
+        GOOS="windows"
+    fi
+
+    # canonical arch: resolved word; invented arch → OS default;
+    # OS-only request → the OS default (or native for an invented OS)
+    if [ -n "$CANON_ARCH" ]; then
+        GOARCH="$CANON_ARCH"
+    elif [ -z "$ARCHWORD" ]; then
+        if [ -z "$CANON_OS" ] && [ -n "$OSWORD" ]; then
+            GOARCH="arm64"
+        else
+            GOARCH="$(default_arch "$GOOS")"
+        fi
+    else
+        GOARCH="$(compat_arch "$GOOS" "")"
+        addnote "unknown arch '$ARCHWORD' → nearest real arch"
+    fi
+
+    # single 'wasm' word: the browser environment is its honest home
+    if [ -z "$OSWORD" ] && [ "$CANON_ARCH" = "wasm" ]; then
+        GOOS="js"
+        GOARCH="wasm"
+        COMPAT=1
+        addnote "'wasm' alone → js/wasm (browser environment)"
+    fi
+
+    # arch-only word that Windows cannot host but Linux can → linux
+    if [ -z "$OSWORD" ] && [ -n "$CANON_ARCH" ] && [ "$CANON_ARCH" != "wasm" ]; then
+        if ! pair_is_real "windows" "$GOARCH"; then
+            if pair_is_real "linux" "$GOARCH"; then
+                GOOS="linux"
+                COMPAT=1
+                addnote "'$ARCHWORD' alone → linux (its natural home)"
+            fi
+        fi
+    fi
+
+    if ! pair_is_real "$GOOS" "$GOARCH"; then
+        RAW="$GOARCH"
+        GOARCH="$(compat_arch "$GOOS" "$GOARCH")"
+        addnote "$GOOS/${RAW:-unknown} is not a real toolchain pair → $GOARCH"
+        COMPAT=1
+    fi
+
+    # alias or distro words used → record them
+    if [ -n "$OSWORD" ] && [ "$OSWORD" != "$CANON_OS" ]; then
+        COMPAT=1
+        if [ -z "$CANON_OS" ]; then
+            : # invented OS — the "unknown OS" note is already added
+        elif [ "$CANON_OS" = "linux" ]; then
+            addnote "'$OSWORD' → linux (Linux distro environment)"
+        else
+            addnote "'$OSWORD' → $CANON_OS"
+        fi
+    fi
+    if [ -n "$ARCHWORD" ] && [ "$ARCHWORD" != "$CANON_ARCH" ]; then
+        COMPAT=1
+        if [ -z "$CANON_ARCH" ]; then
+            : # invented arch — the "unknown arch" note is already added
+        else
+            addnote "'$ARCHWORD' → $CANON_ARCH"
+        fi
+    fi
+fi
+
+# the environment as the user stated it (for the record)
+REQ=""
+if [ -n "$OSWORD" ] || [ -n "$ARCHWORD" ]; then
+    REQ="$OSWORD"
+    if [ -n "$ARCHWORD" ]; then
+        if [ -n "$REQ" ]; then
+            REQ="$REQ/$ARCHWORD"
+        else
+            REQ="$ARCHWORD"
+        fi
+    fi
+fi
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+GO="$HERE/go"
+[ -x "$GO" ] || { echo "mkexe: FATAL: $GO missing" >&2; exit 127; }
+
+# Pure-Go cross builds: no host C toolchain needed. Everything the
+# build cache produces is per-GOOS/GOARCH automatically.
+export CGO_ENABLED=0
+export GOOS="$GOOS"
+export GOARCH="$GOARCH"
+
+NATIVE=""
+if [ "$GOOS/$GOARCH" = "linux/arm64" ]; then
+    NATIVE=" — native, runs on this device (verify by executing)"
+fi
+
+if [ "$COMPAT" -eq 1 ]; then
+    echo "mkexe: env $REQ → $GOOS/$GOARCH (compat — impossible environments build too)" >&2
+    if [ -n "$NOTES" ]; then
+        echo "mkexe: $NOTES" >&2
+    fi
+    echo "mkexe: environment record: $OUT.env (requested → built)" >&2
+fi
+echo "mkexe: building $OUT (GOOS=$GOOS GOARCH=$GOARCH, package $PKG)$NATIVE…" >&2
+
+# -trimpath keeps the binary free of absolute sandbox paths; -ldflags
+# -s -w shaves ~30% off hello-world class binaries.
+if ! "$GO" build -trimpath -ldflags="-s -w" -o "$OUT" "$PKG"; then
+    echo "mkexe: go build failed for GOOS=$GOOS GOARCH=$GOARCH." >&2
+    echo "mkexe: the real environment being built is printed above —" >&2
+    echo "mkexe: check the code or the toolchain, the pair itself is real." >&2
+    exit 1
+fi
+
+if [ "$COMPAT" -eq 1 ]; then
+    {
+        echo "# mkexe v30 environment record — requested vs built"
+        echo "requested: $REQ"
+        echo "built: $GOOS/$GOARCH"
+        echo "mode: compat (nearest real environment)"
+        if [ -n "$NOTES" ]; then
+            echo "notes: $NOTES"
+        fi
+        echo "binary: $OUT"
+    } > "$OUT.env"
+fi
+
+case "$OUT" in
+    *.exe|*.EXE) chmod 755 "$OUT" 2>/dev/null || true ;;
+esac
+
+# Verify what we produced — truncation/corruption shows up here.
+EXEINFO="$HERE/exeinfo"
+SIZE="$(wc -c < "$OUT")"
+if [ "$GOARCH" = "wasm" ]; then
+    # WebAssembly: exeinfo (PE/ELF/Mach-O) can't parse it — check the
+    # 4-byte \0asm module magic instead. The leading NUL byte is
+    # skipped on purpose (NUL is not command-substitution safe): the
+    # last 3 of the first 4 bytes must read "asm".
+    if [ "$(head -c 4 "$OUT" | tail -c 3)" != "asm" ]; then
+        echo "mkexe: build FAILED verification — $OUT is not a wasm module" >&2
+        exit 1
+    fi
+    echo "mkexe: verified wasm magic (\\0asm)" >&2
+elif [ "$GOOS" = "plan9" ] || [ "$GOOS" = "aix" ]; then
+    # plan9 (a.out) and aix (XCOFF) are beyond exeinfo's formats; go
+    # build succeeded and the file is non-empty — size check only.
+    if [ "$SIZE" -le 0 ]; then
+        echo "mkexe: build FAILED verification — empty output" >&2
+        exit 1
+    fi
+    echo "mkexe: ($GOOS/$GOARCH: a.out/XCOFF — size check only, exeinfo can't parse)" >&2
+elif [ -x "$EXEINFO" ]; then
+    if ! "$EXEINFO" "$OUT"; then
+        echo "mkexe: build FAILED verification" >&2
+        exit 1
+    fi
+else
+    echo "mkexe: (exeinfo not present — skipping verify)" >&2
+fi
+echo "mkexe: OK $OUT ($SIZE bytes)" >&2

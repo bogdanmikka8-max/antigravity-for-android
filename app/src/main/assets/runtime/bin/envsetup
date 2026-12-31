@@ -1,0 +1,101 @@
+#!/system/bin/sh
+# envsetup — единый менеджер окружений сборки прямо в Antigravity.
+# Поддерживает: apk (JDK 17 + Android SDK), exe (Go + mkexe), git, python, node, c (gcc/clang).
+set -eu
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+HOME_DIR="${HOME:-/data/user/0/com.antigravity.client/files}"
+LOCAL_DIR="$HOME_DIR/.local"
+
+usage() {
+  cat <<'EOF'
+envsetup — управление окружениями сборки на устройстве
+
+Команды:
+  envsetup status                  Показать статус всех окружений
+  envsetup install <target>        Установить окружение:
+                                   apk | exe | git | python | node | c | all
+EOF
+}
+
+check_bin() {
+  if command -v "$1" >/dev/null 2>&1; then
+    echo "OK"
+  else
+    echo "не установлено"
+  fi
+}
+
+cmd_status() {
+  echo "=== Окружения Antigravity ==="
+  if [ -x "$LOCAL_DIR/jdk/bin/javac" ] && [ -d "$LOCAL_DIR/android-sdk/platforms" ]; then
+    echo "  apk    : OK (JDK 17 + Android SDK)"
+  else
+    echo "  apk    : не установлено (envsetup install apk)"
+  fi
+  if [ -x "$LOCAL_DIR/go/bin/go" ]; then
+    echo "  exe    : OK (Go + mkexe)"
+  else
+    echo "  exe    : по требованию (envsetup install exe)"
+  fi
+  echo "  git    : $(check_bin git)"
+  echo "  python : $(check_bin python3)"
+  echo "  node   : $(check_bin node)"
+  if command -v clang >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
+    echo "  c/c++  : OK"
+  else
+    echo "  c/c++  : не установлено (envsetup install c)"
+  fi
+}
+
+install_one() {
+  case "$1" in
+    apk)
+      "$HERE/mkapk" setup
+      ;;
+    exe)
+      "$HERE/go" version
+      ;;
+    git)
+      "$HERE/pkg" install git
+      ;;
+    python)
+      "$HERE/pkg" install python
+      ;;
+    node)
+      "$HERE/pkg" install nodejs
+      ;;
+    c|cpp|gcc|clang)
+      "$HERE/pkg" install clang || "$HERE/pkg" install gcc
+      ;;
+    all)
+      install_one exe
+      install_one apk
+      install_one git
+      install_one python
+      install_one node
+      ;;
+    *)
+      echo "неизвестное окружение: $1" >&2
+      usage
+      exit 2
+      ;;
+  esac
+}
+
+CMD="${1:-status}"
+shift || true
+case "$CMD" in
+  status) cmd_status ;;
+  install)
+    if [ $# -eq 0 ]; then
+      echo "укажите окружение: apk | exe | git | python | node | c | all" >&2
+      exit 2
+    fi
+    for t in "$@"; do
+      install_one "$t"
+    done
+    ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac

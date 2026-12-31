@@ -1,0 +1,234 @@
+#!/system/bin/sh
+# mkapk — on-device Android APK builder & SDK/JDK installer for Antigravity.
+# Usage:
+#   mkapk setup                    Install/verify JDK 17 + Android SDK
+#   mkapk init <app-name> [pkg]    Create a minimal buildable Android app
+#   mkapk build [dir] [-o app.apk] Compile, dex, package, and sign APK
+set -eu
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+HOME_DIR="${HOME:-/data/user/0/com.antigravity.client/files}"
+LOCAL_DIR="$HOME_DIR/.local"
+JDK_DIR="$LOCAL_DIR/jdk"
+SDK_DIR="$LOCAL_DIR/android-sdk"
+KEYSTORE="$LOCAL_DIR/debug.keystore"
+CURL="$HERE/curl"
+API_LEVEL="${MKAPK_API:-34}"
+BUILD_TOOLS="${MKAPK_BUILD_TOOLS:-34.0.0}"
+
+JDK_URL="https://api.adoptium.net/v3/binary/latest/17/ga/linux/aarch64/jdk/hotspot/normal/eclipse"
+CMDLINE_URL="https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+
+usage() {
+  cat <<'EOF'
+mkapk — сборка и подпись APK прямо на телефоне
+
+Команды:
+  mkapk setup                      Установить/проверить JDK 17 и Android SDK
+  mkapk init <dir> [package]       Создать минимальный Android-проект
+  mkapk build [dir] [-o out.apk]   Собрать и подписать APK
+EOF
+}
+
+ensure_jdk() {
+  if [ -x "$JDK_DIR/bin/javac" ] && [ -x "$JDK_DIR/bin/java" ]; then
+    return 0
+  fi
+  echo "mkapk: установка JDK 17 (linux/aarch64)..." >&2
+  mkdir -p "$LOCAL_DIR"
+  TMP_TGZ="$LOCAL_DIR/jdk17.tar.gz"
+  TMP_EXTRACT="$LOCAL_DIR/jdk-extract"
+  rm -rf "$TMP_EXTRACT" "$JDK_DIR"
+  mkdir -p "$TMP_EXTRACT"
+  "$CURL" -f -L -o "$TMP_TGZ" "$JDK_URL"
+  tar -xzf "$TMP_TGZ" -C "$TMP_EXTRACT"
+  rm -f "$TMP_TGZ"
+  TOP="$(ls -1 "$TMP_EXTRACT" | head -n 1)"
+  if [ -z "$TOP" ] || [ ! -x "$TMP_EXTRACT/$TOP/bin/javac" ]; then
+    echo "mkapk: ошибка распаковки JDK 17" >&2
+    rm -rf "$TMP_EXTRACT"
+    exit 1
+  fi
+  mv "$TMP_EXTRACT/$TOP" "$JDK_DIR"
+  rm -rf "$TMP_EXTRACT"
+  chmod -R 755 "$JDK_DIR/bin" 2>/dev/null || true
+  echo "mkapk: JDK готов ($("$JDK_DIR/bin/java" -version 2>&1 | head -n 1))" >&2
+}
+
+ensure_sdk() {
+  ensure_jdk
+  export JAVA_HOME="$JDK_DIR"
+  export ANDROID_HOME="$SDK_DIR"
+  export ANDROID_SDK_ROOT="$SDK_DIR"
+  export PATH="$JDK_DIR/bin:$PATH"
+
+  SDKM="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+  if [ ! -x "$SDKM" ]; then
+    echo "mkapk: установка Android SDK cmdline-tools..." >&2
+    mkdir -p "$SDK_DIR/cmdline-tools"
+    TMP_ZIP="$LOCAL_DIR/cmdline-tools.zip"
+    TMP_UNZIP="$LOCAL_DIR/cmdline-unzip"
+    rm -rf "$TMP_UNZIP" "$SDK_DIR/cmdline-tools/latest"
+    mkdir -p "$TMP_UNZIP"
+    "$CURL" -f -L -o "$TMP_ZIP" "$CMDLINE_URL"
+    unzip -q "$TMP_ZIP" -d "$TMP_UNZIP"
+    rm -f "$TMP_ZIP"
+    mv "$TMP_UNZIP/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+    rm -rf "$TMP_UNZIP"
+    chmod -R 755 "$SDK_DIR/cmdline-tools/latest/bin" 2>/dev/null || true
+  fi
+
+  ANDROID_JAR="$SDK_DIR/platforms/android-$API_LEVEL/android.jar"
+  BT_DIR="$SDK_DIR/build-tools/$BUILD_TOOLS"
+  if [ ! -f "$ANDROID_JAR" ] || [ ! -d "$BT_DIR" ]; then
+    echo "mkapk: загрузка platforms;android-$API_LEVEL и build-tools;$BUILD_TOOLS..." >&2
+    yes | "$SDKM" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+    "$SDKM" --sdk_root="$SDK_DIR" "platforms;android-$API_LEVEL" "build-tools;$BUILD_TOOLS"
+  fi
+  echo "mkapk: Android SDK готов ($SDK_DIR)" >&2
+}
+
+ensure_keystore() {
+  if [ -f "$KEYSTORE" ]; then
+    return 0
+  fi
+  mkdir -p "$LOCAL_DIR"
+  "$JDK_DIR/bin/keytool" -genkeypair -v \
+    -keystore "$KEYSTORE" \
+    -storepass android -keypass android \
+    -alias androiddebugkey \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+}
+
+cmd_init() {
+  DIR="${1:-}"
+  PKG="${2:-com.example.app}"
+  if [ -z "$DIR" ]; then
+    echo "usage: mkapk init <dir> [package]" >&2
+    exit 2
+  fi
+  PKG_PATH="$(echo "$PKG" | tr '.' '/')"
+  mkdir -p "$DIR/src/$PKG_PATH" "$DIR/res/values"
+  cat > "$DIR/AndroidManifest.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="$PKG"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <application android:label="App">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+EOF
+  cat > "$DIR/src/$PKG_PATH/MainActivity.java" <<EOF
+package $PKG;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.widget.TextView;
+
+public class MainActivity extends Activity {
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        TextView tv = new TextView(this);
+        tv.setText("Hello from on-device APK build!");
+        tv.setTextSize(20);
+        tv.setPadding(48, 96, 48, 48);
+        setContentView(tv);
+    }
+}
+EOF
+  echo "mkapk: проект создан в $DIR ($PKG)"
+}
+
+cmd_build() {
+  PROJ_DIR="."
+  OUT_APK=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o|--output) shift; OUT_APK="$1" ;;
+      -*) echo "unknown flag: $1" >&2; exit 2 ;;
+      *) PROJ_DIR="$1" ;;
+    esac
+    shift
+  done
+  PROJ_DIR="$(cd "$PROJ_DIR" && pwd)"
+  if [ -z "$OUT_APK" ]; then
+    OUT_APK="$PROJ_DIR/app-release.apk"
+  fi
+
+  ensure_sdk
+  ensure_keystore
+
+  export JAVA_HOME="$JDK_DIR"
+  export ANDROID_HOME="$SDK_DIR"
+  ANDROID_JAR="$SDK_DIR/platforms/android-$API_LEVEL/android.jar"
+  BT_DIR="$SDK_DIR/build-tools/$BUILD_TOOLS"
+
+  if [ -f "$PROJ_DIR/gradlew" ]; then
+    echo "mkapk: обнаружен Gradle-проект, запуск ./gradlew assembleRelease..." >&2
+    (cd "$PROJ_DIR" && chmod +x ./gradlew && ./gradlew assembleRelease --no-daemon)
+    exit 0
+  fi
+
+  MANIFEST="$PROJ_DIR/AndroidManifest.xml"
+  if [ ! -f "$MANIFEST" ]; then
+    echo "mkapk: не найден AndroidManifest.xml в $PROJ_DIR" >&2
+    exit 1
+  fi
+
+  BUILD_DIR="$PROJ_DIR/build-mkapk"
+  rm -rf "$BUILD_DIR"
+  mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/obj" "$BUILD_DIR/dex" "$BUILD_DIR/res_flat"
+
+  AAPT2="$BT_DIR/aapt2"
+  D8_JAR="$BT_DIR/lib/d8.jar"
+  APKSIGNER_JAR="$BT_DIR/lib/apksigner.jar"
+
+  if [ -d "$PROJ_DIR/res" ] && [ "$(ls -A "$PROJ_DIR/res" 2>/dev/null || true)" != "" ]; then
+    "$AAPT2" compile --dir "$PROJ_DIR/res" -o "$BUILD_DIR/res.zip"
+    "$AAPT2" link -I "$ANDROID_JAR" --manifest "$MANIFEST" \
+      --java "$BUILD_DIR/gen" -o "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/res.zip"
+  else
+    "$AAPT2" link -I "$ANDROID_JAR" --manifest "$MANIFEST" \
+      --java "$BUILD_DIR/gen" -o "$BUILD_DIR/unsigned.apk"
+  fi
+
+  JAVA_FILES="$(find "$PROJ_DIR/src" "$BUILD_DIR/gen" -name '*.java' 2>/dev/null || true)"
+  if [ -z "$JAVA_FILES" ]; then
+    echo "mkapk: не найдено .java файлов в $PROJ_DIR/src" >&2
+    exit 1
+  fi
+
+  "$JDK_DIR/bin/javac" --release 11 -classpath "$ANDROID_JAR" -d "$BUILD_DIR/obj" $JAVA_FILES
+  CLASS_FILES="$(find "$BUILD_DIR/obj" -name '*.class')"
+  "$JDK_DIR/bin/java" -cp "$D8_JAR" com.android.tools.r8.D8 \
+    --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" $CLASS_FILES
+
+  (cd "$BUILD_DIR/dex" && "$HERE/zip" "$BUILD_DIR/unsigned.apk" classes.dex >/dev/null 2>&1 || \
+    "$JDK_DIR/bin/jar" uf "$BUILD_DIR/unsigned.apk" classes.dex)
+
+  "$JDK_DIR/bin/java" -jar "$APKSIGNER_JAR" sign \
+    --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
+    --out "$OUT_APK" "$BUILD_DIR/unsigned.apk"
+
+  echo "mkapk: готово -> $OUT_APK"
+}
+
+CMD="${1:-help}"
+shift || true
+case "$CMD" in
+  setup) ensure_sdk ;;
+  init) cmd_init "$@" ;;
+  build) cmd_build "$@" ;;
+  -h|--help|help) usage ;;
+  *) echo "неизвестная команда: $CMD" >&2; usage; exit 2 ;;
+esac
