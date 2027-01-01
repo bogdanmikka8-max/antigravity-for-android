@@ -178,6 +178,8 @@ final class AutoTunnelClient {
             if (!country.isEmpty()) sb.append(" · ").append(country);
             else if (!node.isEmpty()) sb.append(" · ").append(node);
             if (latencyMs > 0) sb.append(" · ").append(latencyMs).append(" мс");
+            long uptimeSec = st.optLong("uptimeSec", 0L);
+            if (uptimeSec >= 60) sb.append(" · ").append(uptimeSec / 60).append(" мин");
             if (poolSize > 1) sb.append(" (резерв: ").append(poolSize - 1).append(")");
             sb.append(" ✓");
             return sb.toString();

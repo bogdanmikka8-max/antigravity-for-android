@@ -357,27 +357,27 @@ public class SettingsActivity extends AppCompatActivity {
     private void testGoogleConnectivity() {
         autoTunnelStatus.setText("проверка связи с Google AI и Cloud Code…");
         new Thread(() -> {
-            boolean geminiOk = false;
-            boolean ccOk = false;
-            String err = "";
+            String geminiRes;
+            String ccRes;
+            long t0 = System.currentTimeMillis();
             try {
                 java.net.Socket s1 = ConnectRelay.dialUpstream(this, "generativelanguage.googleapis.com", 443);
+                long ms1 = System.currentTimeMillis() - t0;
                 s1.close();
-                geminiOk = true;
+                geminiRes = "Gemini: " + ms1 + " мс ✓";
             } catch (Exception e) {
-                err = "Gemini: " + e.getMessage();
+                geminiRes = "Gemini: ошибка";
             }
+            long t1 = System.currentTimeMillis();
             try {
                 java.net.Socket s2 = ConnectRelay.dialUpstream(this, "daily-cloudcode-pa.googleapis.com", 443);
+                long ms2 = System.currentTimeMillis() - t1;
                 s2.close();
-                ccOk = true;
+                ccRes = "Cloud Code: " + ms2 + " мс ✓";
             } catch (Exception e) {
-                if (!err.isEmpty()) err += " | ";
-                err += "CloudCode: " + e.getMessage();
+                ccRes = "Cloud Code: ошибка";
             }
-            final String msg = (geminiOk && ccOk)
-                    ? "Связь OK: Gemini ✓ Cloud Code ✓"
-                    : "Ошибка связи: " + err;
+            final String msg = geminiRes + "  |  " + ccRes;
             runOnUiThread(() -> {
                 autoTunnelStatus.setText(msg);
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show();

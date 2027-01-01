@@ -79,7 +79,8 @@ type TunnelManager struct {
 	lastProbe     time.Time
 	lastTraffic   time.Time
 	watchdogFails int
-	searching     bool
+	connectedSince time.Time
+	searching      bool
 }
 
 func NewTunnelManager(cachePath, relayURL string) *TunnelManager {
@@ -108,6 +109,7 @@ func (m *TunnelManager) Status() map[string]any {
 		"country":    m.country,
 		"latencyMs":  m.latencyMs,
 		"poolSize":   len(m.pool),
+		"uptimeSec":  func() int64 { if m.ready && !m.connectedSince.IsZero() { return int64(time.Since(m.connectedSince).Seconds()) }; return 0 }(),
 	}
 }
 
@@ -538,6 +540,7 @@ func (m *TunnelManager) tryActivateNode(ctx context.Context, n Node) bool {
 	m.latencyMs = res.LatencyMs
 	m.detail = fmt.Sprintf("авто-обход: %s (%d мс)", n.DisplayName(), res.LatencyMs)
 	m.lastProbe = time.Now()
+	m.connectedSince = time.Now()
 	m.mu.Unlock()
 	log.Printf("[autotunnel] activated node %s (%s, %dms)", n.Host, res.Country, res.LatencyMs)
 	return true
