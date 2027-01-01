@@ -84,6 +84,7 @@ type TunnelManager struct {
 	lastTraffic   time.Time
 	watchdogFails int
 	connectedSince time.Time
+	lastDirectFail time.Time
 	searching      bool
 }
 
@@ -199,7 +200,11 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 
 func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
 	if !forceBypass {
-		m.setState("probing", false, "проверка прямого доступа к Google AI…")
+		m.mu.RLock()
+		recentFail := !m.lastDirectFail.IsZero() && time.Since(m.lastDirectFail) < 15*time.Second
+		m.mu.RUnlock()
+		if !recentFail {
+			m.setState("probing", false, "проверка прямого доступа к Google AI…")
 		res := ProbeGoogleAI(ctx, directDial)
 		if res.OK {
 			m.mu.Lock()
@@ -214,7 +219,11 @@ func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
 			log.Printf("[autotunnel] direct access OK (country=%s, %dms)", res.Country, res.LatencyMs)
 			return
 		}
+		m.mu.Lock()
+		m.lastDirectFail = time.Now()
+		m.mu.Unlock()
 		log.Printf("[autotunnel] direct access blocked/failed: %s (geo=%v)", res.Error, res.GeoBlock)
+		}
 	}
 
 	// Priority 2: personal/project WebSocket relay or node URI (vless://, trojan://, ss://, vmess://)
@@ -415,7 +424,7 @@ func (m *TunnelManager) topUpPool(ctx context.Context) {
 	}
 	m.mu.Lock()
 	for _, n := range added {
-		if !existing[n.Key()] && len(m.pool) < 15 {
+		if !existing[n.Key()] && len(m.pool) < 15 && (n.LatencyMs <= 3500 || len(m.pool) < 3) {
 			existing[n.Key()] = true
 			m.pool = append(m.pool, n)
 		}
@@ -549,6 +558,7 @@ func (m *TunnelManager) tryActivateNode(ctx context.Context, n Node) bool {
 			m.pool[i].LatencyMs = res.LatencyMs
 			m.pool[i].LastOKUnix = n.LastOKUnix
 			m.poolIdx = i
+			m.saveCacheLocked()
 			break
 		}
 	}
