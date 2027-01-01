@@ -18,8 +18,8 @@ import java.nio.charset.StandardCharsets;
 final class AutoTunnelClient {
 
     private static final String TAG = "AutoTunnelClient";
-    private static final long CACHE_TTL_READY_MS = 2000L;
-    private static final long CACHE_TTL_PENDING_MS = 500L;
+    private static final long CACHE_TTL_READY_MS = 6000L;
+    private static final long CACHE_TTL_PENDING_MS = 1000L;
     private static final long FAIL_DEBOUNCE_MS = 4000L;
 
     private static volatile long lastFetchMs;

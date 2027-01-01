@@ -404,7 +404,8 @@ public class CoreService extends Service {
         final long graceMs = 30_000;
         long lastUp = System.currentTimeMillis();
         while (started.get()) {
-            try { Thread.sleep(4_000); } catch (InterruptedException e) { return; }
+            long pollMs = (MainActivity.isForeground() || agentBusy) ? 4_000L : 12_000L;
+            try { Thread.sleep(pollMs); } catch (InterruptedException e) { return; }
             Process p = coreProcess;
             if (p == null) {
                 if (isPortUp()) {
@@ -504,7 +505,7 @@ public class CoreService extends Service {
         // change our lightweight tools (pkg/webdesk/curl/agutil) finish in ~1-2s
         // instead of re-decompressing the 246 MB engine.gzip every time.
         String wantEngine = "2.43.1-patchelf2";
-        String want = "2.43.1-v1.3";
+        String want = "2.43.1-v1.5";
 
         String curInstalled = readString(marker);
         boolean hasCore = coreFile.isFile() && coreFile.length() > 100_000_000L;
@@ -1336,7 +1337,7 @@ public class CoreService extends Service {
                     getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm == null) return;
             int mode = Build.VERSION.SDK_INT >= 29
-                    ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    ? android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
                     : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
             wifiLock = wm.createWifiLock(mode, "Antigravity:wifi");
             wifiLock.setReferenceCounted(false);

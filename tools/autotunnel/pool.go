@@ -53,6 +53,10 @@ var defaultFeeds = []string{
 	"https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
 	"https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/vless.txt",
 	"https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/trojan.txt",
+	"https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/trojan.txt",
+	"https://cdn.jsdelivr.net/gh/ebrasha/free-v2ray-public-list@main/vless_configs.txt",
+	"https://cdn.jsdelivr.net/gh/Epodonios/v2ray-configs@main/Splitted-By-Protocol/vless.txt",
+	"https://cdn.jsdelivr.net/gh/Epodonios/v2ray-configs@main/Splitted-By-Protocol/trojan.txt",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
 	"https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
 }
@@ -73,6 +77,7 @@ type TunnelManager struct {
 	country     string
 	latencyMs   int
 	lastProbe   time.Time
+	lastTraffic time.Time
 	searching   bool
 }
 
@@ -110,24 +115,32 @@ func (m *TunnelManager) Start(ctx context.Context) {
 	go m.healthLoop(ctx)
 }
 
-// healthLoop periodically checks the active bypass node in the background,
-// silently fails over before chat requests hit dead nodes, and retries
-// discovery automatically if a previous offline search failed.
+// healthLoop uses an adaptive interval to save battery: checks every ~60s
+// while traffic is active, and backs off to 3 min when idle.
 func (m *TunnelManager) healthLoop(ctx context.Context) {
-	ticker := time.NewTicker(45 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(60 * time.Second)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 		m.mu.RLock()
 		mode := m.mode
 		ready := m.ready
 		inst := m.activeInst
 		searching := m.searching
+		lastTraffic := m.lastTraffic
 		m.mu.RUnlock()
+
+		idle := !lastTraffic.IsZero() && time.Since(lastTraffic) > 2*time.Minute
+		nextWait := 60 * time.Second
+		if idle {
+			nextWait = 180 * time.Second
+		}
+		timer.Reset(nextWait)
+
 		if searching {
 			continue
 		}
@@ -136,7 +149,7 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 			m.Reprobe(ctx, false)
 			continue
 		}
-		if mode != "autopool" || inst == nil {
+		if mode != "autopool" || inst == nil || idle {
 			continue
 		}
 		dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
@@ -240,11 +253,12 @@ func (m *TunnelManager) Rotate(ctx context.Context, forceBypass bool) bool {
 }
 
 func (m *TunnelManager) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	m.mu.RLock()
+	m.mu.Lock()
+	m.lastTraffic = time.Now()
 	rc := m.activeRelay
 	inst := m.activeInst
 	mode := m.mode
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	if mode == "relay" && rc != nil {
 		return rc.Dial(ctx, network, addr)
@@ -476,7 +490,7 @@ func (m *TunnelManager) refreshAndActivate(ctx context.Context) bool {
 		if r.node.LatencyMs > 0 && r.node.LatencyMs <= 1500 {
 			fastCount++
 		}
-		if fastCount >= 3 || len(winners) >= 8 {
+		if fastCount >= 5 || len(winners) >= 12 {
 			cancel()
 			break
 		}

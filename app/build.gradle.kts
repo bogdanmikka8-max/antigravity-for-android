@@ -12,8 +12,8 @@ android {
         // allows exec() of binaries unpacked into the app's filesDir.
         minSdk = 24
         targetSdk = 28
-        versionCode = 130
-        versionName = "1.3"
+        versionCode = 150
+        versionName = "1.5"
     }
 
     signingConfigs {
