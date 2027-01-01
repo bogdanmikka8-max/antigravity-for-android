@@ -59,6 +59,10 @@ var defaultFeeds = []string{
 	"https://cdn.jsdelivr.net/gh/Epodonios/v2ray-configs@main/Splitted-By-Protocol/trojan.txt",
 	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
 	"https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
+	"https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vmess.txt",
+	"https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/ss.txt",
+	"https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/vmess.txt",
+	"https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/shadowsocks.txt",
 }
 
 type TunnelManager struct {
@@ -411,11 +415,16 @@ func (m *TunnelManager) topUpPool(ctx context.Context) {
 	}
 	m.mu.Lock()
 	for _, n := range added {
-		if !existing[n.Key()] && len(m.pool) < 12 {
+		if !existing[n.Key()] && len(m.pool) < 15 {
 			existing[n.Key()] = true
 			m.pool = append(m.pool, n)
 		}
 	}
+	sort.Slice(m.pool, func(i, j int) bool {
+		if m.pool[i].LatencyMs <= 0 { return false }
+		if m.pool[j].LatencyMs <= 0 { return true }
+		return m.pool[i].LatencyMs < m.pool[j].LatencyMs
+	})
 	m.saveCacheLocked()
 	m.mu.Unlock()
 	log.Printf("[autotunnel] background top-up added %d backup node(s) (poolSize=%d)", len(added), len(m.pool))
@@ -534,6 +543,15 @@ func (m *TunnelManager) tryActivateNode(ctx context.Context, n Node) bool {
 	m.activeInst = inst
 	nCopy := n
 	m.activeNode = &nCopy
+	for i := range m.pool {
+		if m.pool[i].Key() == n.Key() {
+			m.pool[i].Country = res.Country
+			m.pool[i].LatencyMs = res.LatencyMs
+			m.pool[i].LastOKUnix = n.LastOKUnix
+			m.poolIdx = i
+			break
+		}
+	}
 	m.mode = "autopool"
 	m.ready = true
 	m.country = res.Country
