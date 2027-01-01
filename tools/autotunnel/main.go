@@ -1,0 +1,94 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+func main() {
+	socksAddr := flag.String("socks", "127.0.0.1:45161", "local SOCKS5 listen address")
+	ctrlAddr := flag.String("ctrl", "127.0.0.1:45162", "local HTTP control API listen address")
+	cachePath := flag.String("cache", "", "path to autotunnel_cache.json")
+	relayURL := flag.String("relay", "", "optional project WSS/HTTPS relay URL")
+	flag.Parse()
+
+	initAndroidDNS()
+
+	if *cachePath == "" {
+		if home := os.Getenv("HOME"); home != "" {
+			*cachePath = filepath.Join(home, "autotunnel_cache.json")
+		}
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	mgr := NewTunnelManager(*cachePath, *relayURL)
+
+	socksLn, err := net.Listen("tcp", *socksAddr)
+	if err != nil {
+		log.Fatalf("[autotunnel] listen socks %s: %v", *socksAddr, err)
+	}
+	defer func() { _ = socksLn.Close() }()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(mgr.Status())
+	})
+	mux.HandleFunc("/reprobe", func(w http.ResponseWriter, r *http.Request) {
+		refreshAndroidDNS()
+		go mgr.Reprobe(ctx, false)
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/rotate", func(w http.ResponseWriter, r *http.Request) {
+		force := r.URL.Query().Get("force") == "1"
+		ok := mgr.Rotate(ctx, force)
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": ok, "status": mgr.Status()})
+	})
+	mux.HandleFunc("/fail", func(w http.ResponseWriter, r *http.Request) {
+		go mgr.Rotate(ctx, false)
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+
+	ctrlSrv := &http.Server{
+		Addr:              *ctrlAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Printf("[autotunnel] control API on http://%s", *ctrlAddr)
+		if err := ctrlSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("[autotunnel] control server error: %v", err)
+		}
+	}()
+
+	// Initial direct-vs-bypass probe + background watchdog runs asynchronously.
+	go mgr.Start(ctx)
+
+	// Unblock socksLn.Accept() immediately on SIGTERM/SIGINT so the daemon
+	// never lingers holding ports 45161/45162.
+	go func() {
+		<-ctx.Done()
+		_ = socksLn.Close()
+	}()
+
+	log.Printf("[autotunnel] SOCKS5 listening on %s", fmtListenAddr(*socksAddr))
+	serveSOCKS5(ctx, socksLn, mgr)
+
+	sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer scancel()
+	_ = ctrlSrv.Shutdown(sctx)
+}

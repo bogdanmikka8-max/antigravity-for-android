@@ -378,6 +378,9 @@ final class UnlockProxy {
                 sawGeoBlock = true;
                 transport = e;
                 Log.w(TAG, "geo block, attempt " + (attempt + 1));
+                if (AutoTunnelSettings.isEnabled(ctx) && attempt < RETRIES) {
+                    AutoTunnelClient.rotateNode(true);
+                }
             } catch (SafetyBlockException e) {
                 sawSafetyBlock = true;
                 transport = e;
@@ -386,6 +389,9 @@ final class UnlockProxy {
                 transport = e;
                 ConnectRelay.markDpiOrNetworkIssue(UPSTREAM_HOST);
                 Log.w(TAG, "upstream attempt " + (attempt + 1) + " failed: " + e);
+                if (AutoTunnelSettings.isEnabled(ctx) && attempt < RETRIES) {
+                    AutoTunnelClient.notifyFailureAsync();
+                }
             }
         }
         if (sawGeoBlock) {
@@ -516,9 +522,9 @@ final class UnlockProxy {
     private HttpURLConnection openUpstream(Request req) throws IOException {
         CoreService.touchWakeLock();
         URL url = new URL("https://" + UPSTREAM_HOST + req.path);
-        String userProxy = ProxySettings.get(ctx);
+        boolean useTunnel = ConnectRelay.shouldUseTunnel(ctx, UPSTREAM_HOST);
         HttpURLConnection c;
-        if (!userProxy.isEmpty()) {
+        if (useTunnel) {
             java.net.Socket raw = ConnectRelay.dialUpstream(ctx, UPSTREAM_HOST, 443);
             try {
                 javax.net.ssl.SSLSocketFactory f =

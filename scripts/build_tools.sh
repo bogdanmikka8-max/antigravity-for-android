@@ -1,17 +1,6 @@
 #!/usr/bin/env bash
-# Cross-builds the exe-toolchain helpers (exeinfo, fetchpack) and the
-# v32 base-CLI utilities (curl, awk) as static linux/arm64 binaries into
-# assets/runtime/bin/. Committed alongside bash/busybox — same policy as
-# the rest of the runtime toolbox.
-#
-# curl: dependency-free Go HTTPS client (Android 16 seccomp kills static
-# glibc binaries with SIGSYS, and toybox has no curl). TLS verifies
-# against SSL_CERT_FILE/CURL_CA_BUNDLE so github.com works on-device.
-# awk: thin CLI over the pure-Go goawk interpreter (MIT) — toybox has no
-# awk and busybox awk dies with SIGSYS like the rest of busybox.
-#
-# Requires a Go toolchain on PATH (>= 1.21). Locally and in CI alike:
-#   scripts/build_tools.sh
+# Cross-builds the runtime Go helpers as static linux/arm64 binaries into
+# assets/runtime/bin/, plus libseccomp_compat.so into assets/runtime/lib/.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -31,6 +20,11 @@ for tool in exeinfo fetchpack pkg webdesk dev curl awk agutil; do
     -trimpath -ldflags="-s -w" -o "$OLDPWD/$BIN/$tool" .)
 done
 
+echo "building ag-autotunnel (linux/arm64, static)…"
+(cd "tools/autotunnel" && \
+  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 "$GO" build \
+  -trimpath -ldflags="-s -w" -o "$OLDPWD/$BIN/ag-autotunnel" .)
+
 if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
   echo "building libseccomp_compat.so (linux/arm64)…"
   mkdir -p app/src/main/assets/runtime/lib
@@ -40,18 +34,16 @@ if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
 fi
 
 chmod 755 "$BIN/exeinfo" "$BIN/fetchpack" "$BIN/pkg" "$BIN/webdesk" \
-  "$BIN/dev" "$BIN/curl" "$BIN/awk" "$BIN/agutil"
-# sanity: our own inspector must recognize our own downloader
+  "$BIN/dev" "$BIN/curl" "$BIN/awk" "$BIN/agutil" "$BIN/ag-autotunnel"
+
 file_out="$("$BIN/exeinfo" "$BIN/fetchpack" 2>/dev/null || true)"
 case "$file_out" in
   *"elf"*"EM_AARCH64"*"static"*|*"elf"*"arm"*"static"*)
-    echo "OK: $BIN/exeinfo + $BIN/fetchpack + $BIN/pkg"
+    echo "OK: $BIN/exeinfo + $BIN/fetchpack + $BIN/pkg + $BIN/ag-autotunnel"
     ;;
   *)
-    # exeinfo is arm64 — on an amd64 host we cannot run it; fall back
-    # to a size check (the CI battery re-verifies on-device).
-    [ -s "$BIN/exeinfo" ] && [ -s "$BIN/fetchpack" ] && [ -s "$BIN/pkg" ] \
-      && echo "OK (sizes): $(stat -c%s "$BIN/exeinfo") + $(stat -c%s "$BIN/fetchpack") + $(stat -c%s "$BIN/pkg") bytes" \
+    [ -s "$BIN/exeinfo" ] && [ -s "$BIN/fetchpack" ] && [ -s "$BIN/pkg" ] && [ -s "$BIN/ag-autotunnel" ] \
+      && echo "OK (sizes): $(stat -c%s "$BIN/exeinfo") + $(stat -c%s "$BIN/fetchpack") + $(stat -c%s "$BIN/pkg") + $(stat -c%s "$BIN/ag-autotunnel") bytes" \
       || { echo "FATAL: tool build produced empty files" >&2; exit 1; }
     ;;
 esac

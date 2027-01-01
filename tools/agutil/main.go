@@ -157,9 +157,6 @@ func runZip(args []string) int {
 				if err != nil {
 					return err
 				}
-				if d.IsDir() {
-					return addFile(p, p)
-				}
 				return addFile(p, p)
 			})
 			if err != nil {
@@ -484,6 +481,7 @@ func runJq(args []string) int {
 	rawOutput := false
 	compact := false
 	filter := "."
+	filterSet := false
 	var files []string
 
 	for i := 0; i < len(args); i++ {
@@ -504,8 +502,9 @@ func runJq(args []string) int {
 					compact = true
 				}
 			}
-		case filter == "." && (a == "." || strings.HasPrefix(a, ".")):
+		case !filterSet:
 			filter = a
+			filterSet = true
 		default:
 			files = append(files, a)
 		}
@@ -524,28 +523,26 @@ func runJq(args []string) int {
 			fmt.Fprintf(os.Stderr, "jq: parse error: %v\n", err)
 			return 4
 		}
-		val, ok := evalJqPath(doc, filter)
-		if !ok {
-			fmt.Println("null")
-			return 0
-		}
-		if rawOutput {
-			if s, isStr := val.(string); isStr {
-				fmt.Println(s)
-				return 0
+		vals := evalJq(doc, filter)
+		for _, val := range vals {
+			if rawOutput {
+				if s, isStr := val.(string); isStr {
+					fmt.Println(s)
+					continue
+				}
 			}
+			var out []byte
+			if compact {
+				out, err = json.Marshal(val)
+			} else {
+				out, err = json.MarshalIndent(val, "", "  ")
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "jq: %v\n", err)
+				return 3
+			}
+			fmt.Println(string(out))
 		}
-		var out []byte
-		if compact {
-			out, err = json.Marshal(val)
-		} else {
-			out, err = json.MarshalIndent(val, "", "  ")
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "jq: %v\n", err)
-			return 3
-		}
-		fmt.Println(string(out))
 		return 0
 	}
 
@@ -567,49 +564,204 @@ func runJq(args []string) int {
 	return 0
 }
 
-func evalJqPath(doc any, filter string) (any, bool) {
-	if filter == "" || filter == "." {
-		return doc, true
+// evalJq evaluates a filter supporting pipes (`|`), array/object iteration
+// (`.[]`, `.items[].name`), indexing (`.items[0]`), `length`, and `keys`.
+func evalJq(doc any, filter string) []any {
+	stages := splitJqPipes(filter)
+	cur := []any{doc}
+	for _, stage := range stages {
+		stage = strings.TrimSpace(stage)
+		if stage == "" || stage == "." {
+			continue
+		}
+		var next []any
+		for _, item := range cur {
+			next = append(next, evalJqStage(item, stage)...)
+		}
+		cur = next
 	}
-	cur := doc
-	parts := strings.Split(strings.TrimPrefix(filter, "."), ".")
+	return cur
+}
+
+func splitJqPipes(filter string) []string {
+	var parts []string
+	var buf strings.Builder
+	inQuote := false
+	for i := 0; i < len(filter); i++ {
+		ch := filter[i]
+		if ch == '"' && (i == 0 || filter[i-1] != '\\') {
+			inQuote = !inQuote
+		}
+		if ch == '|' && !inQuote {
+			parts = append(parts, buf.String())
+			buf.Reset()
+			continue
+		}
+		buf.WriteByte(ch)
+	}
+	parts = append(parts, buf.String())
+	return parts
+}
+
+func evalJqStage(doc any, stage string) []any {
+	switch stage {
+	case "length":
+		switch v := doc.(type) {
+		case []any:
+			return []any{len(v)}
+		case map[string]any:
+			return []any{len(v)}
+		case string:
+			return []any{len(v)}
+		case nil:
+			return []any{0}
+		default:
+			return []any{nil}
+		}
+	case "keys":
+		switch v := doc.(type) {
+		case map[string]any:
+			ks := make([]string, 0, len(v))
+			for k := range v {
+				ks = append(ks, k)
+			}
+			sort.Strings(ks)
+			out := make([]any, len(ks))
+			for i, k := range ks {
+				out[i] = k
+			}
+			return []any{out}
+		case []any:
+			out := make([]any, len(v))
+			for i := range v {
+				out[i] = i
+			}
+			return []any{out}
+		default:
+			return []any{nil}
+		}
+	}
+
+	if stage == "." {
+		return []any{doc}
+	}
+	cur := []any{doc}
+	parts := strings.Split(strings.TrimPrefix(stage, "."), ".")
 	for _, p := range parts {
 		if p == "" {
 			continue
 		}
-		// Handle key[idx] or [idx]
-		if br := strings.IndexByte(p, '['); br >= 0 && strings.HasSuffix(p, "]") {
-			key := p[:br]
-			idxStr := p[br+1 : len(p)-1]
-			if key != "" {
-				m, ok := cur.(map[string]any)
-				if !ok {
-					return nil, false
-				}
-				cur, ok = m[key]
-				if !ok {
-					return nil, false
-				}
-			}
-			idx, err := strconv.Atoi(idxStr)
-			if err != nil {
-				return nil, false
-			}
-			arr, ok := cur.([]any)
-			if !ok || idx < 0 || idx >= len(arr) {
-				return nil, false
-			}
-			cur = arr[idx]
-			continue
+		var next []any
+		for _, item := range cur {
+			next = append(next, evalJqSegment(item, p)...)
 		}
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		cur, ok = m[p]
-		if !ok {
-			return nil, false
-		}
+		cur = next
 	}
-	return cur, true
+	return cur
+}
+
+func evalJqSegment(item any, seg string) []any {
+	// Parse optional leading key followed by zero or more [idx]/[]/["key"] suffixes.
+	br := strings.IndexByte(seg, '[')
+	cur := []any{item}
+	if br != 0 {
+		key := seg
+		if br > 0 {
+			key = seg[:br]
+		}
+		if key != "" {
+			var next []any
+			for _, v := range cur {
+				m, ok := v.(map[string]any)
+				if !ok {
+					next = append(next, nil)
+					continue
+				}
+				val, exists := m[key]
+				if !exists {
+					next = append(next, nil)
+				} else {
+					next = append(next, val)
+				}
+			}
+			cur = next
+		}
+		if br < 0 {
+			return cur
+		}
+		seg = seg[br:]
+	}
+
+	for len(seg) > 0 {
+		if seg[0] != '[' {
+			break
+		}
+		end := strings.IndexByte(seg, ']')
+		if end < 0 {
+			return []any{nil}
+		}
+		inside := strings.TrimSpace(seg[1:end])
+		seg = seg[end+1:]
+
+		var next []any
+		for _, v := range cur {
+			if inside == "" {
+				switch col := v.(type) {
+				case []any:
+					next = append(next, col...)
+				case map[string]any:
+					ks := make([]string, 0, len(col))
+					for k := range col {
+						ks = append(ks, k)
+					}
+					sort.Strings(ks)
+					for _, k := range ks {
+						next = append(next, col[k])
+					}
+				}
+				continue
+			}
+			if len(inside) >= 2 && inside[0] == '"' && inside[len(inside)-1] == '"' {
+				k := inside[1 : len(inside)-1]
+				if m, ok := v.(map[string]any); ok {
+					if val, exists := m[k]; exists {
+						next = append(next, val)
+					} else {
+						next = append(next, nil)
+					}
+				} else {
+					next = append(next, nil)
+				}
+				continue
+			}
+			idx, err := strconv.Atoi(inside)
+			if err != nil {
+				next = append(next, nil)
+				continue
+			}
+			arr, ok := v.([]any)
+			if !ok {
+				next = append(next, nil)
+				continue
+			}
+			if idx < 0 {
+				idx = len(arr) + idx
+			}
+			if idx < 0 || idx >= len(arr) {
+				next = append(next, nil)
+			} else {
+				next = append(next, arr[idx])
+			}
+		}
+		cur = next
+	}
+	return cur
+}
+
+func evalJqPath(doc any, filter string) (any, bool) {
+	res := evalJq(doc, filter)
+	if len(res) == 0 || res[0] == nil {
+		return nil, false
+	}
+	return res[0], true
 }

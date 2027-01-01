@@ -1,7 +1,6 @@
 package com.antigravity.client;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.util.Log;
 
 import java.io.File;
@@ -15,44 +14,19 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
-* Client-side eligibility/region patch for the bundled language_server
- * (v2.41.1, arm64).
+ * Client-side eligibility/region patch for the bundled language_server
+ * (v2.43.1, arm64).
  *
-* Google returns an AuthResult whose hasValidAuth field (bool at struct
- * offset +8) is false for accounts in not-yet-supported regions. Seven
- * separate gates read that flag across the login/plan flow; the visible
- * symptom is the plan selector showing "Your current account is not eligible
- * for Antigravity, because it is not currently available in your location".
+ * Seven separate gates read AuthResult.hasValidAuth (bool at struct offset +8)
+ * across the login and plan-selection flow. Each gate is the instruction pair:
+ *   ldrb wR,[xN,#8]        ; load hasValidAuth
+ *   tbz/tbnz wR,#0,<else>  ; branch away from the eligible path if 0
+ * followed by a unique 4-byte anchor instruction. The patch rewrites the pair:
+ *   movz wR,#1 ; strb wR,[xN,#8]
+ * forcing the flag true in memory. Each 12-byte signature occurs once in 2.43.1.
  *
-* Each gate is the instruction pair
- * ldrb wR,[xN,#8]        ; load hasValidAuth
- * tbz/tbnz wR,#0,<else>  ; branch away from the "eligible" path if 0
- * followed by an unrelated 4-byte instruction that anchors the signature.
- * The patch rewrites the pair into
- * movz wR,#1 ; strb wR,[xN,#8]
- * so the flag is forced to TRUE IN MEMORY — every later reader of the same
- * AuthResult also sees true. This mirrors the technique of the known desktop
- * patchers (QNIX-Dev/eligibility-antigravity-patcher "Manager" patch), with
- * signatures derived from disassembly of our exact build. Each 12-byte
- * signature occurs exactly once in the whole 251 MB binary.
- *
-* Gates (v2.41.1):
- * 0x8183708 PersonalAuthValidator.Validate      (auth check)
- * 0x8174a7c finalizeLoginAfterValidate          (login)
- * 0x8174ab4 finalizeLoginAfterValidate (2nd)
- * 0x817ab00 resolveAutomaticPlan                (plan selection)
- * 0x817c7d0 selectConsumerPlan                  (plan selector UI)
- * 0x81655c0 evaluateCurrentAuthWithCause        (status evaluation)
- * 0x8165718 evaluateCurrentAuthWithCause (2nd)
- *
-* Safety: the original file is kept as liblanguage_server.so.orig; every
- * write is verified; disabling the toggle restores the original. If a
- * signature is not found (different engine version) that gate is skipped;
- * the engine is never corrupted.
- *
-* NOT patchable locally: the server-side IP gate (HTTP 400 "User location
- * is not supported") and mid-read connection aborts caused by network
- * filtering — for those, set a proxy in the app settings.
+ * Safety: every write is verified; disabling the toggle reverts all 7 gates
+ * in-place from Gate.sig without requiring a 268 MB backup copy.
  */
 final class RegionPatch {
 
@@ -67,14 +41,14 @@ final class RegionPatch {
 
     private static Gate[] gates() {
         List<Gate> l = new ArrayList<>();
-        // [ldrb wRt,[xRn,#8]] [tbz/tbnz wRt,#0] [tail] -> [movz wRt,#1] [strb wRt,[xRn,#8]]
+        // v2.43.1 arm64: [ldrb wRt,[xRn,#8]] [tbz/tbnz wRt,#0] [tail] -> [movz wRt,#1] [strb wRt,[xRn,#8]]
         add(l, "05204039051500361f2003d5", "2500805205200039"); // evaluateCurrentAuthWithCause
-        add(l, "43204039c3000036e06f41f9", "2300805243200039"); // evaluateCurrentAuthWithCause 2
-        add(l, "2320403903070036e00b41f9", "2300805223200039"); // resolveAutomaticPlan
+        add(l, "43204039c3000036e07741f9", "2300805243200039"); // evaluateCurrentAuthWithCause 2
+        add(l, "23204039c3070036e02b41f9", "2300805223200039"); // resolveAutomaticPlan
         add(l, "0420403924020036e10b54a9", "2400805204200039"); // selectConsumerPlan
-        add(l, "43214039c30200361b310094", "2300805243210039"); // finalizeLoginAfterValidate
+        add(l, "43214039c3020036bb420094", "2300805243210039"); // finalizeLoginAfterValidate
         add(l, "64204039c4000036e07740f9", "2400805264200039"); // finalizeLoginAfterValidate 2
-        add(l, "64204039a4010036e49749a9", "2400805264200039"); // PersonalAuthValidator.Validate
+        add(l, "64204039a4010036e4974aa9", "2400805264200039"); // PersonalAuthValidator.Validate
         return l.toArray(new Gate[0]);
     }
 
@@ -113,17 +87,16 @@ final class RegionPatch {
     // -------------------------------------------------------------- api
 
     /**
-* Runs on every engine start and on every toggle change. Applies or
+     * Runs on every engine start and on every toggle change. Applies or
      * reverts the patch on the unpacked binary. Idempotent; leaves the
      * engine untouched when signatures are absent.
      */
     static void sync(Context ctx) {
         File bin = new File(ctx.getFilesDir(), CoreService.RUNTIME_DIR + "/bin/liblanguage_server.so");
-        if (!bin.isFile()) return; // not unpacked yet
+        if (!bin.isFile()) return;
         try {
             if (isEnabled(ctx)) {
                 int[] r = apply(bin);
-                // r[0]=patched now, r[1]=already patched, r[2]=missing
                 if (r[0] + r[1] == 0) {
                     setStatus(ctx, "сигнатуры не найдены (движок не тронут)");
                     Log.w(TAG, "no gate signatures found — engine left unpatched");
@@ -152,14 +125,12 @@ final class RegionPatch {
     /** @return {newly patched, already patched, missing} */
     private static int[] apply(File bin) throws IOException {
         Gate[] gs = gates();
-        // find offsets first (read-only pass)
         long[] sigOff = new long[gs.length];
         long[] replOff = new long[gs.length];
         int missing = 0;
         for (int i = 0; i < gs.length; i++) {
             sigOff[i] = find(bin, gs[i].sig);
             if (sigOff[i] < 0) {
-                // maybe already patched: look for repl + original tail
                 byte[] repl12 = Arrays.copyOf(gs[i].repl, 12);
                 System.arraycopy(gs[i].sig, 8, repl12, 8, 4);
                 replOff[i] = find(bin, repl12);
@@ -180,16 +151,12 @@ final class RegionPatch {
             return new int[]{0, already, missing};
         }
 
-        // v40: no 246 MB backup copy needed — revert() restores all 7 gates
-        // in-place from Gate.sig. Remove any legacy .orig copy left by v32-v37
-        // to immediately reclaim ~246 MB of internal storage.
         File bak = new File(bin.getParentFile(), "liblanguage_server.so.orig");
         if (bak.isFile()) {
             //noinspection ResultOfMethodCallIgnored
             bak.delete();
         }
 
-        // write + verify each
         try (RandomAccessFile raf = new RandomAccessFile(bin, "rw")) {
             for (int i = 0; i < gs.length; i++) {
                 if (sigOff[i] < 0) continue;
@@ -206,7 +173,7 @@ final class RegionPatch {
         return new int[]{patched, already, missing};
     }
 
-    /** v40: reverts patched gates in-place (0 bytes backup); also handles legacy .orig. */
+    /** Reverts patched gates in-place (0 bytes backup); also handles legacy .orig. */
     private static boolean revert(File bin) throws IOException {
         File bak = new File(bin.getParentFile(), "liblanguage_server.so.orig");
         if (bak.isFile()) {
@@ -242,7 +209,7 @@ final class RegionPatch {
         return true;
     }
 
-    /** Stream-scans the file for the pattern (251 MB, read-only). */
+    /** Stream-scans the file for the pattern (read-only). */
     private static long find(File f, byte[] pat) throws IOException {
         final int W = 1 << 20;
         byte[] buf = new byte[W + pat.length];

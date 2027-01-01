@@ -1,0 +1,578 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"sort"
+	"sync"
+	"time"
+
+	xraycore "github.com/xtls/xray-core/core"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/infra/conf/serial"
+
+	// Minimal Xray features required for outbound dialing (VLESS/Reality, Trojan, SS, VMess).
+	_ "github.com/xtls/xray-core/app/dispatcher"
+	_ "github.com/xtls/xray-core/app/log"
+	_ "github.com/xtls/xray-core/app/policy"
+	_ "github.com/xtls/xray-core/app/proxyman/inbound"
+	_ "github.com/xtls/xray-core/app/proxyman/outbound"
+	_ "github.com/xtls/xray-core/proxy/blackhole"
+	_ "github.com/xtls/xray-core/proxy/freedom"
+	_ "github.com/xtls/xray-core/proxy/shadowsocks"
+	_ "github.com/xtls/xray-core/proxy/trojan"
+	_ "github.com/xtls/xray-core/proxy/vless/outbound"
+	_ "github.com/xtls/xray-core/proxy/vmess/outbound"
+	_ "github.com/xtls/xray-core/transport/internet/grpc"
+	_ "github.com/xtls/xray-core/transport/internet/httpupgrade"
+	_ "github.com/xtls/xray-core/transport/internet/reality"
+	_ "github.com/xtls/xray-core/transport/internet/splithttp"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	_ "github.com/xtls/xray-core/transport/internet/tls"
+	_ "github.com/xtls/xray-core/transport/internet/udp"
+	_ "github.com/xtls/xray-core/transport/internet/websocket"
+	_ "github.com/xtls/xray-core/transport/internet/headers/http"
+	_ "github.com/xtls/xray-core/transport/internet/headers/noop"
+	_ "github.com/xtls/xray-core/transport/internet/tagged/taggedimpl"
+)
+
+// Verified public feeds mirrored via CDNs & direct raw mirrors reachable without VPN.
+var defaultFeeds = []string{
+	"https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS.txt",
+	"https://fastly.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/BLACK_VLESS_RUS_mobile.txt",
+	"https://cdn.jsdelivr.net/gh/igareck/vpn-configs-for-russia@main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+	"https://gitlab.com/igareck/vpn-configs-for-russia/-/raw/main/BLACK_VLESS_RUS.txt",
+	"https://cdn.jsdelivr.net/gh/roosterkid/openproxylist@main/V2RAY_RAW.txt",
+	"https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
+	"https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/vless.txt",
+	"https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/trojan.txt",
+	"https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt",
+	"https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt",
+}
+
+type TunnelManager struct {
+	mu        sync.RWMutex
+	cachePath string
+	relayURL  string
+
+	mode        string // probing | direct | searching | relay | autopool
+	ready       bool
+	detail      string
+	activeNode  *Node
+	activeInst  *xraycore.Instance
+	activeRelay *RelayClient
+	pool        []Node // top verified fastest nodes
+	poolIdx     int
+	country     string
+	latencyMs   int
+	lastProbe   time.Time
+	searching   bool
+}
+
+func NewTunnelManager(cachePath, relayURL string) *TunnelManager {
+	m := &TunnelManager{
+		cachePath: cachePath,
+		relayURL:  relayURL,
+		mode:      "probing",
+		detail:    "проверка прямого доступа к Google AI…",
+	}
+	m.loadCache()
+	return m
+}
+
+func (m *TunnelManager) Status() map[string]any {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	activeName := ""
+	if m.activeNode != nil {
+		activeName = m.activeNode.DisplayName()
+	}
+	return map[string]any{
+		"mode":       m.mode,
+		"ready":      m.ready,
+		"detail":     m.detail,
+		"activeNode": activeName,
+		"country":    m.country,
+		"latencyMs":  m.latencyMs,
+		"poolSize":   len(m.pool),
+	}
+}
+
+func (m *TunnelManager) Start(ctx context.Context) {
+	m.Reprobe(ctx, false)
+	go m.healthLoop(ctx)
+}
+
+// healthLoop periodically checks the active bypass node in the background,
+// silently fails over before chat requests hit dead nodes, and retries
+// discovery automatically if a previous offline search failed.
+func (m *TunnelManager) healthLoop(ctx context.Context) {
+	ticker := time.NewTicker(45 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		m.mu.RLock()
+		mode := m.mode
+		ready := m.ready
+		inst := m.activeInst
+		searching := m.searching
+		m.mu.RUnlock()
+		if searching {
+			continue
+		}
+		if !ready {
+			log.Printf("[autotunnel] watchdog: tunnel not ready (mode=%s), re-probing…", mode)
+			m.Reprobe(ctx, false)
+			continue
+		}
+		if mode != "autopool" || inst == nil {
+			continue
+		}
+		dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+			dest, err := xnet.ParseDestination("tcp:" + addr)
+			if err != nil {
+				return nil, err
+			}
+			return xraycore.Dial(dctx, inst, dest)
+		}
+		tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		res := ProbeGoogleAI(tctx, dialFn)
+		cancel()
+		if !res.OK {
+			log.Printf("[autotunnel] watchdog: active node failed (%s), rotating…", res.Error)
+			m.Rotate(ctx, true)
+		} else {
+			m.mu.Lock()
+			m.latencyMs = res.LatencyMs
+			m.lastProbe = time.Now()
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
+	if !forceBypass {
+		m.setState("probing", false, "проверка прямого доступа к Google AI…")
+		res := ProbeGoogleAI(ctx, directDial)
+		if res.OK {
+			m.mu.Lock()
+			m.closeActiveLocked()
+			m.mode = "direct"
+			m.ready = true
+			m.country = res.Country
+			m.latencyMs = res.LatencyMs
+			m.detail = "работает напрямую"
+			m.lastProbe = time.Now()
+			m.mu.Unlock()
+			log.Printf("[autotunnel] direct access OK (country=%s, %dms)", res.Country, res.LatencyMs)
+			return
+		}
+		log.Printf("[autotunnel] direct access blocked/failed: %s (geo=%v)", res.Error, res.GeoBlock)
+	}
+
+	// Priority 2: personal/project WebSocket relay or node URI (vless://, trojan://, ss://, vmess://)
+	if m.relayURL != "" {
+		if node, err := ParseNodeURI(m.relayURL); err == nil {
+			m.setState("searching", false, "подключение к личному серверу…")
+			if m.tryActivateNode(ctx, node) {
+				return
+			}
+			log.Printf("[autotunnel] personal node %s failed", node.Host)
+		} else if rc, err := ParseRelayURL(m.relayURL); err == nil {
+			m.setState("searching", false, "подключение к релею…")
+			res := ProbeGoogleAI(ctx, rc.Dial)
+			if res.OK {
+				m.mu.Lock()
+				m.closeActiveLocked()
+				m.activeRelay = rc
+				m.mode = "relay"
+				m.ready = true
+				m.country = res.Country
+				m.latencyMs = res.LatencyMs
+				m.detail = "релей активен"
+				m.lastProbe = time.Now()
+				m.mu.Unlock()
+				log.Printf("[autotunnel] relay OK (%s, %dms)", res.Country, res.LatencyMs)
+				return
+			}
+			log.Printf("[autotunnel] relay failed: %s", res.Error)
+		}
+	}
+
+	// Priority 3: built-in Auto-Pool (cached top nodes first, then live feeds)
+	if m.activateFromCache(ctx) {
+		return
+	}
+	m.refreshAndActivate(ctx)
+}
+
+func (m *TunnelManager) Rotate(ctx context.Context, forceBypass bool) bool {
+	m.mu.Lock()
+	if len(m.pool) > 1 {
+		m.poolIdx = (m.poolIdx + 1) % len(m.pool)
+		cand := m.pool[m.poolIdx]
+		m.mu.Unlock()
+		if m.tryActivateNode(ctx, cand) {
+			return true
+		}
+	} else {
+		m.mu.Unlock()
+	}
+	if forceBypass {
+		return m.refreshAndActivate(ctx)
+	}
+	m.Reprobe(ctx, false)
+	m.mu.RLock()
+	ok := m.ready
+	m.mu.RUnlock()
+	return ok
+}
+
+func (m *TunnelManager) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	m.mu.RLock()
+	rc := m.activeRelay
+	inst := m.activeInst
+	mode := m.mode
+	m.mu.RUnlock()
+
+	if mode == "relay" && rc != nil {
+		return rc.Dial(ctx, network, addr)
+	}
+	if mode == "autopool" && inst != nil {
+		dest, err := xnet.ParseDestination("tcp:" + addr)
+		if err != nil {
+			return nil, err
+		}
+		return xraycore.Dial(ctx, inst, dest)
+	}
+	return directDial(ctx, network, addr)
+}
+
+func (m *TunnelManager) setState(mode string, ready bool, detail string) {
+	m.mu.Lock()
+	m.mode = mode
+	m.ready = ready
+	m.detail = detail
+	m.mu.Unlock()
+}
+
+func (m *TunnelManager) closeActiveLocked() {
+	if m.activeInst != nil {
+		_ = m.activeInst.Close()
+		m.activeInst = nil
+	}
+	m.activeRelay = nil
+	m.activeNode = nil
+}
+
+func (m *TunnelManager) loadCache() {
+	if m.cachePath == "" {
+		return
+	}
+	b, err := os.ReadFile(m.cachePath)
+	if err != nil {
+		return
+	}
+	var cached []Node
+	if err := json.Unmarshal(b, &cached); err == nil && len(cached) > 0 {
+		m.pool = cached
+	}
+}
+
+func (m *TunnelManager) saveCacheLocked() {
+	if m.cachePath == "" {
+		return
+	}
+	b, err := json.MarshalIndent(m.pool, "", "  ")
+	if err == nil {
+		_ = os.WriteFile(m.cachePath, b, 0600)
+	}
+}
+
+func (m *TunnelManager) activateFromCache(ctx context.Context) bool {
+	m.mu.RLock()
+	snapshot := append([]Node(nil), m.pool...)
+	m.mu.RUnlock()
+	if len(snapshot) == 0 {
+		return false
+	}
+	m.setState("searching", false, "подключение к быстрому узлу из кэша…")
+	for i, n := range snapshot {
+		if m.tryActivateNode(ctx, n) {
+			m.mu.Lock()
+			m.poolIdx = i
+			m.mu.Unlock()
+			return true
+		}
+	}
+	return false
+}
+
+func (m *TunnelManager) tryActivateNode(ctx context.Context, n Node) bool {
+	inst, err := buildXrayInstance(n)
+	if err != nil {
+		return false
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		return false
+	}
+	dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+		dest, err := xnet.ParseDestination("tcp:" + addr)
+		if err != nil {
+			return nil, err
+		}
+		return xraycore.Dial(dctx, inst, dest)
+	}
+	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	res := ProbeGoogleAI(tctx, dialFn)
+	cancel()
+	if !res.OK {
+		_ = inst.Close()
+		return false
+	}
+	n.Country = res.Country
+	n.LatencyMs = res.LatencyMs
+	n.LastOKUnix = time.Now().Unix()
+
+	m.mu.Lock()
+	m.closeActiveLocked()
+	m.activeInst = inst
+	nCopy := n
+	m.activeNode = &nCopy
+	m.mode = "autopool"
+	m.ready = true
+	m.country = res.Country
+	m.latencyMs = res.LatencyMs
+	m.detail = fmt.Sprintf("авто-обход: %s (%d мс)", n.DisplayName(), res.LatencyMs)
+	m.lastProbe = time.Now()
+	m.mu.Unlock()
+	log.Printf("[autotunnel] activated node %s (%s, %dms)", n.Host, res.Country, res.LatencyMs)
+	return true
+}
+
+func (m *TunnelManager) refreshAndActivate(ctx context.Context) bool {
+	m.mu.Lock()
+	if m.searching {
+		m.mu.Unlock()
+		return false
+	}
+	m.searching = true
+	m.mode = "searching"
+	m.ready = false
+	m.detail = "поиск живого зарубежного узла…"
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.searching = false
+		m.mu.Unlock()
+	}()
+
+	candidates := fetchCandidates(ctx, defaultFeeds, 300)
+	if len(candidates) == 0 {
+		m.setState("searching", false, "не удалось загрузить список узлов")
+		return false
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Score() > candidates[j].Score()
+	})
+	if len(candidates) > 120 {
+		candidates = candidates[:120]
+	}
+
+	type result struct {
+		node Node
+		res  ProbeResult
+	}
+	results := make(chan result, 16)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+
+	probeCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+
+	for _, c := range candidates {
+		wg.Add(1)
+		go func(n Node) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-probeCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			// Fast TCP pre-check (2.5s) skips dead nodes before spinning up Xray/TLS.
+			tcpConn, tcpErr := (&net.Dialer{Timeout: 2500 * time.Millisecond}).DialContext(
+				probeCtx, "tcp", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
+			if tcpErr != nil {
+				return
+			}
+			_ = tcpConn.Close()
+
+			inst, err := buildXrayInstance(n)
+			if err != nil {
+				return
+			}
+			if err := inst.Start(); err != nil {
+				_ = inst.Close()
+				return
+			}
+			dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+				dest, err := xnet.ParseDestination("tcp:" + addr)
+				if err != nil {
+					return nil, err
+				}
+				return xraycore.Dial(dctx, inst, dest)
+			}
+			tctx, tcancel := context.WithTimeout(probeCtx, 8*time.Second)
+			r := ProbeGoogleAI(tctx, dialFn)
+			tcancel()
+			_ = inst.Close()
+			if r.OK {
+				n.Country = r.Country
+				n.LatencyMs = r.LatencyMs
+				n.LastOKUnix = time.Now().Unix()
+				select {
+				case results <- result{node: n, res: r}:
+				default:
+				}
+			}
+		}(c)
+	}
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var winners []Node
+	fastCount := 0
+	var graceTimer *time.Timer
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+	for r := range results {
+		winners = append(winners, r.node)
+		if len(winners) == 1 {
+			// Once the first working node is found, wait at most 5s extra to
+			// collect fast backup nodes instead of blocking for the full 35s.
+			graceTimer = time.AfterFunc(5*time.Second, cancel)
+		}
+		if r.node.LatencyMs > 0 && r.node.LatencyMs <= 1500 {
+			fastCount++
+		}
+		if fastCount >= 3 || len(winners) >= 8 {
+			cancel()
+			break
+		}
+	}
+	if len(winners) == 0 {
+		m.setState("searching", false, "живые узлы не найдены — проверьте интернет")
+		return false
+	}
+	sort.Slice(winners, func(i, j int) bool {
+		return winners[i].LatencyMs < winners[j].LatencyMs
+	})
+	m.mu.Lock()
+	m.pool = winners
+	m.poolIdx = 0
+	m.saveCacheLocked()
+	m.mu.Unlock()
+
+	for i, w := range winners {
+		if m.tryActivateNode(ctx, w) {
+			m.mu.Lock()
+			m.poolIdx = i
+			m.mu.Unlock()
+			return true
+		}
+	}
+	m.setState("searching", false, "не удалось активировать найденные узлы")
+	return false
+}
+
+func buildXrayInstance(n Node) (*xraycore.Instance, error) {
+	rawJSON, err := BuildXrayJSON(n)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON))
+	if err != nil {
+		return nil, err
+	}
+	return xraycore.New(cfg)
+}
+
+func fetchCandidates(ctx context.Context, feeds []string, limit int) []Node {
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext:       directDial,
+			DisableKeepAlives: true,
+		},
+	}
+	type feedOut struct {
+		nodes []Node
+	}
+	ch := make(chan feedOut, len(feeds))
+	var wg sync.WaitGroup
+	fctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+
+	for _, u := range feeds {
+		wg.Add(1)
+		go func(feedURL string) {
+			defer wg.Done()
+			req, err := http.NewRequestWithContext(fctx, http.MethodGet, feedURL, nil)
+			if err != nil {
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			_ = resp.Body.Close()
+			if resp.StatusCode != 200 {
+				return
+			}
+			ch <- feedOut{nodes: ParseFeedLines(body)}
+		}(u)
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
+	var out []Node
+	seen := map[string]bool{}
+	for item := range ch {
+		for _, n := range item.nodes {
+			k := n.Key()
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, n)
+			if len(out) >= limit {
+				return out
+			}
+		}
+	}
+	return out
+}

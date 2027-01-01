@@ -65,6 +65,9 @@ public class SettingsActivity extends AppCompatActivity {
     private TextView regionStatus;
     private SwitchCompat switchUnlock;
     private TextView unlockStatus;
+    private SwitchCompat switchAutoTunnel;
+    private TextView autoTunnelStatus;
+    private android.widget.EditText proxyInput;
     private SwitchCompat switchScratch;
     private TextView scratchStatus;
     private SwitchCompat switchBoot;
@@ -101,6 +104,9 @@ public class SettingsActivity extends AppCompatActivity {
         regionStatus = findViewById(R.id.settings_region_status);
         switchUnlock = findViewById(R.id.settings_switch_unlock);
         unlockStatus = findViewById(R.id.settings_unlock_status);
+        switchAutoTunnel = findViewById(R.id.settings_switch_autotunnel);
+        autoTunnelStatus = findViewById(R.id.settings_autotunnel_status);
+        proxyInput = findViewById(R.id.settings_proxy_input);
         switchScratch = findViewById(R.id.settings_switch_scratch);
         scratchStatus = findViewById(R.id.settings_scratch_status);
         switchBoot = findViewById(R.id.settings_switch_boot);
@@ -127,6 +133,11 @@ public class SettingsActivity extends AppCompatActivity {
 
         findViewById(R.id.btn_backup_chats_now).setOnClickListener(v -> backupChatsNow());
         findViewById(R.id.btn_restore_chats_now).setOnClickListener(v -> restoreChatsNow());
+
+        findViewById(R.id.btn_rotate_tunnel).setOnClickListener(v -> rotateTunnelNow());
+        findViewById(R.id.btn_test_google).setOnClickListener(v -> testGoogleConnectivity());
+        findViewById(R.id.btn_save_proxy).setOnClickListener(v -> saveCustomProxy());
+        proxyInput.setText(ProxySettings.get(this));
 
         setupSwitches();
         batteryBtn.setOnClickListener(v -> requestBatteryExemption());
@@ -227,6 +238,16 @@ public class SettingsActivity extends AppCompatActivity {
                     : "выключен — нажмите «Перезапустить»");
         });
 
+        switchAutoTunnel.setChecked(AutoTunnelSettings.isEnabled(this));
+        switchAutoTunnel.setOnCheckedChangeListener((btn, checked) -> {
+            AutoTunnelSettings.setEnabled(this, checked);
+            autoTunnelStatus.setText(checked ? "запускается…" : "выключен (работа напрямую)");
+            new Thread(() -> {
+                CoreService.syncAutoTunnel(this);
+                refreshAutoTunnelStatusAsync();
+            }, "settings-autotunnel-toggle").start();
+        });
+
         switchScratch.setChecked(ScratchRedirect.isEnabled(this));
         switchScratch.setOnCheckedChangeListener((btn, checked) -> {
             ScratchRedirect.setEnabled(this, checked);
@@ -304,7 +325,77 @@ public class SettingsActivity extends AppCompatActivity {
         refreshChatBackupStatus();
         refreshScratchStatus();
         refreshBatteryStatus();
+        refreshAutoTunnelStatusAsync();
         refreshStorageAsync();
+    }
+
+    private void refreshAutoTunnelStatusAsync() {
+        if (autoTunnelStatus == null) return;
+        final boolean enabled = AutoTunnelSettings.isEnabled(this);
+        new Thread(() -> {
+            String line = AutoTunnelClient.summaryLine(enabled);
+            runOnUiThread(() -> {
+                if (autoTunnelStatus != null) autoTunnelStatus.setText(line);
+            });
+        }, "autotunnel-status").start();
+    }
+
+    private void rotateTunnelNow() {
+        autoTunnelStatus.setText("подбор нового сервера…");
+        new Thread(() -> {
+            boolean ok = AutoTunnelClient.rotateNode(true);
+            String line = AutoTunnelClient.summaryLine(AutoTunnelSettings.isEnabled(this));
+            runOnUiThread(() -> {
+                autoTunnelStatus.setText(line);
+                Toast.makeText(this, ok ? "Сервер обновлён" : "Не удалось подобрать сервер",
+                        Toast.LENGTH_SHORT).show();
+            });
+        }, "autotunnel-rotate").start();
+    }
+
+    private void testGoogleConnectivity() {
+        autoTunnelStatus.setText("проверка связи с Google AI и Cloud Code…");
+        new Thread(() -> {
+            boolean geminiOk = false;
+            boolean ccOk = false;
+            String err = "";
+            try {
+                java.net.Socket s1 = ConnectRelay.dialUpstream(this, "generativelanguage.googleapis.com", 443);
+                s1.close();
+                geminiOk = true;
+            } catch (Exception e) {
+                err = "Gemini: " + e.getMessage();
+            }
+            try {
+                java.net.Socket s2 = ConnectRelay.dialUpstream(this, "daily-cloudcode-pa.googleapis.com", 443);
+                s2.close();
+                ccOk = true;
+            } catch (Exception e) {
+                if (!err.isEmpty()) err += " | ";
+                err += "CloudCode: " + e.getMessage();
+            }
+            final String msg = (geminiOk && ccOk)
+                    ? "Связь OK: Gemini ✓ Cloud Code ✓"
+                    : "Ошибка связи: " + err;
+            runOnUiThread(() -> {
+                autoTunnelStatus.setText(msg);
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            });
+        }, "test-google").start();
+    }
+
+    private void saveCustomProxy() {
+        String raw = proxyInput.getText().toString().trim();
+        String err = ProxySettings.validate(raw);
+        if (err != null) {
+            Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+            return;
+        }
+        ProxySettings.set(this, raw);
+        ConnectRelay.clearNetworkCaches();
+        Toast.makeText(this, raw.isEmpty() ? "Прокси очищен (Direct-First)" : "Прокси сохранён",
+                Toast.LENGTH_SHORT).show();
+        refreshAutoTunnelStatusAsync();
     }
 
     private void refreshStorageAsync() {

@@ -33,7 +33,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y patchelf qemu-user gcc-aarch64-linux-gnu
 
-      - name: Fetch and patch language_server
+      - name: Fetch and patch language_server 2.43.1
         run: scripts/fetch_core.sh
 
       - name: Set up Go
@@ -48,20 +48,35 @@ jobs:
       - name: Patch glibc runtime paths
         run: python3 scripts/patch_glibc_paths.py
 
-      - name: Smoke-test direct-exec patched language_server
+      - name: Smoke-test direct-exec patched language_server 2.43.1
         run: |
           set -euo pipefail
           chmod +x app/src/main/assets/runtime/lib/ld-linux-aarch64.so.1
           sudo mkdir -p /data/data/com.antigravity.client/files/runtime /data/data/com.antigravity.client/files/usr/glibc/etc
           sudo ln -sfn "$PWD/app/src/main/assets/runtime/lib" /data/data/com.antigravity.client/files/runtime/lib
           sudo ln -sfn /data/data/com.antigravity.client/files/usr/glibc /data/data/com.antigravity.client/env
+          sudo cp /etc/resolv.conf /data/data/com.antigravity.client/files/usr/glibc/etc/resolv.conf
+          printf "hosts: files dns\n" | sudo tee /data/data/com.antigravity.client/files/usr/glibc/etc/nsswitch.conf >/dev/null
+          printf "127.0.0.1 localhost\n::1 localhost\n" | sudo tee /data/data/com.antigravity.client/files/usr/glibc/etc/hosts >/dev/null
           TMPBIN="$(mktemp -d)"
           mkdir -p "$TMPBIN/bin"
           ln -sfn "$PWD/app/src/main/assets/runtime/lib" "$TMPBIN/lib"
           gzip -dc app/src/main/assets/runtime/bin/engine.gzip > "$TMPBIN/bin/liblanguage_server.so"
           chmod +x "$TMPBIN/bin/liblanguage_server.so"
+          python3 scripts/patch_userns.py --verify "$TMPBIN/bin/liblanguage_server.so"
+          python3 - "$TMPBIN/bin/liblanguage_server.so" app/src/main/java/com/antigravity/client/RegionPatch.java <<'PY'
+          import re, sys
+          data = open(sys.argv[1], "rb").read()
+          src = open(sys.argv[2], "r", encoding="utf-8").read()
+          sigs = re.findall(r'add\(l,\s*"([0-9a-fA-F]{24})"', src)
+          assert len(sigs) == 7, f"expected 7 RegionPatch gates, parsed {len(sigs)}"
+          for i, h in enumerate(sigs, 1):
+              c = data.count(bytes.fromhex(h))
+              assert c == 1, f"gate #{i} ({h}) count={c} != 1"
+          print("OK: verified 7/7 unique RegionPatch gates in 2.43.1 binary")
+          PY
           QEMU="$(command -v qemu-aarch64 || command -v qemu-aarch64-static)"
-          OUT="$("$QEMU" "$TMPBIN/bin/liblanguage_server.so" --help 2>&1 || true)"
+          OUT="$(cd /tmp && GODEBUG=netdns=cgo "$QEMU" "$TMPBIN/bin/liblanguage_server.so" --help 2>&1 || true)"
           echo "$OUT" | head -n 15
           echo "$OUT" | grep -q "SIGILL handler active"
           echo "$OUT" | grep -q "Usage of"
@@ -79,10 +94,8 @@ jobs:
           (cd tools/webdesk && go test ./...)
           (cd tools/curl && go test ./...)
           (cd tools/agutil && go test ./...)
+          (cd tools/autotunnel && go test ./...)
 
-      # v4 signature (.idsig) so incremental installs via adb work.
-      # The runner ships apksigner as a wrapper script (no jar at the
-      # lib/ path), so locate the jar and fall back to the wrapper.
       - name: Sign APK with v4 (idsig)
         run: |
           set -eu

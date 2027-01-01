@@ -52,7 +52,7 @@ public class CoreService extends Service {
             "--standalone",
             "--override_ide_name", "antigravity",
             "--subclient_type", "hub",
-            "--override_ide_version", "2.41.1",
+            "--override_ide_version", "2.43.1",
             "--override_user_agent_name", "antigravity",
             "--https_server_port", "0",
             "--http_server_port", String.valueOf(HTTP_PORT),
@@ -78,8 +78,10 @@ public class CoreService extends Service {
     private static volatile String webdeskToken;
     private static volatile String lastError;
     private volatile UnlockProxy unlockProxy;
-    /** local CONNECT relay (no-VPN SmartDNS + Anti-DPI + Worker relay). */
+    /** local CONNECT relay (Direct-First + optional AutoTunnel / user proxy). */
     private volatile ConnectRelay relay;
+    /** Background zero-config geo-bypass daemon (ag-autotunnel). */
+    private volatile Process autoTunnelProc;
     /** Multi-channel OAuth/external URL launcher watcher. */
     private volatile OpenUrlWatcher openUrlWatcher;
     private volatile com.antigravity.client.net.NetworkMonitor networkMonitor;
@@ -186,6 +188,7 @@ public class CoreService extends Service {
             relay.stop();
             relay = null;
         }
+        autoTunnelStop();
         if (openUrlWatcher != null) {
             openUrlWatcher.stop();
             openUrlWatcher = null;
@@ -293,6 +296,10 @@ public class CoreService extends Service {
             // through the user's proxy when one is set in settings. This
             // gives us one controllable funnel for all engine traffic
             // (retry on DPI aborts, single proxy path for http AND socks5).
+            if (AutoTunnelSettings.isEnabled(this)) {
+                autoTunnelStart();
+            }
+
             if (relay == null) {
                 ConnectRelay r = new ConnectRelay(this);
                 if (r.start()) {
@@ -496,8 +503,8 @@ public class CoreService extends Service {
         // v40: split engine version vs tools version so APK updates that only
         // change our lightweight tools (pkg/webdesk/curl/agutil) finish in ~1-2s
         // instead of re-decompressing the 246 MB engine.gzip every time.
-        String wantEngine = "2.41.1-patchelf3";
-        String want = "2.41.1-v2";
+        String wantEngine = "2.43.1-patchelf2";
+        String want = "2.43.1-v1.3";
 
         String curInstalled = readString(marker);
         boolean hasCore = coreFile.isFile() && coreFile.length() > 100_000_000L;
@@ -917,7 +924,7 @@ public class CoreService extends Service {
         env.put("TMPDIR", getCacheDir().getAbsolutePath());
         env.put("LANG", "C.UTF-8");
         env.put("LC_ALL", "C.UTF-8");
-        env.put("GODEBUG", "netdns=go");
+        env.put("GODEBUG", "netdns=cgo");
         env.put("TERM", "xterm-256color");
         // Emit ANTIGRAVITY_OPEN_URL + route browser shims via OpenUrlWatcher for OAuth popup.
         env.put("ANTIGRAVITY_VSCODE_HOST", "1");
@@ -1231,8 +1238,8 @@ public class CoreService extends Service {
                 java.util.List<String> cmd = new java.util.ArrayList<>();
                 cmd.add(pkgBin.getAbsolutePath());
                 cmd.add("install");
-                if (!gitBin.isFile()) cmd.add("git");
-                if (!pyBin.isFile()) cmd.add("python");
+                if (!gitBin.isFile()) cmd.add("git-glibc");
+                if (!pyBin.isFile()) cmd.add("python-glibc");
                 if (cmd.size() <= 2) {
                     writeString(marker, "ok");
                     return;
@@ -1256,7 +1263,6 @@ public class CoreService extends Service {
 
     private void cleanupLegacyFiles() {
         try {
-            new File(getCacheDir(), "autotunnel.log").delete();
             File sp = new File(getApplicationInfo().dataDir, "shared_prefs/account_profiles.xml");
             if (sp.isFile()) sp.delete();
         } catch (Exception ignore) {}
@@ -1373,10 +1379,130 @@ public class CoreService extends Service {
             ConnectRelay.clearNetworkCaches();
             writeResolvConf(new File(getFilesDir(), "etc/resolv.conf"));
             writeGlibcEtc();
+            if (AutoTunnelSettings.isEnabled(this)) {
+                AutoTunnelClient.reprobeAsync();
+            }
             Log.i(TAG, "resolv.conf + DNS caches refreshed (" + why + ")");
         } catch (Exception e) {
             Log.w(TAG, "resolv refresh failed: " + e);
         }
+    }
+
+    // -------------------------------------------------- autotunnel (v1.3)
+
+    static void syncAutoTunnel(Context ctx) {
+        CoreService s = instance;
+        if (s == null) return;
+        s.autoTunnelStop();
+        if (AutoTunnelSettings.isEnabled(ctx)) {
+            s.autoTunnelStart();
+        }
+        AutoTunnelClient.invalidateCache();
+    }
+
+    private void killOrphanAutoTunnel() {
+        try {
+            File[] procs = new File("/proc").listFiles();
+            if (procs == null) return;
+            int me = android.os.Process.myPid();
+            for (File p : procs) {
+                String name = p.getName();
+                if (!name.matches("\\d+")) continue;
+                int pid = Integer.parseInt(name);
+                if (pid == me) continue;
+                try {
+                    String cmdline = readSmallFile(new File(p, "cmdline"));
+                    if (cmdline != null && cmdline.contains("ag-autotunnel")
+                            && cmdline.contains(String.valueOf(AutoTunnelSettings.SOCKS_PORT))) {
+                        android.os.Process.sendSignal(pid, 9);
+                    }
+                } catch (Exception ignore) {}
+            }
+        } catch (Exception ignore) {}
+    }
+
+    private void autoTunnelStart() {
+        if (autoTunnelProc != null && autoTunnelProc.isAlive()) {
+            return;
+        }
+        try {
+            File bin = new File(getFilesDir(), RUNTIME_DIR + "/bin/ag-autotunnel");
+            if (!bin.isFile()) {
+                Supervisor.event("warn", "autotunnel", "binary missing (older runtime)");
+                return;
+            }
+            killOrphanAutoTunnel();
+            ArrayList<String> cmd = new ArrayList<>();
+            cmd.add(bin.getAbsolutePath());
+            cmd.add("-socks");
+            cmd.add("127.0.0.1:" + AutoTunnelSettings.SOCKS_PORT);
+            cmd.add("-ctrl");
+            cmd.add("127.0.0.1:" + AutoTunnelSettings.CONTROL_PORT);
+            cmd.add("-cache");
+            cmd.add(new File(getFilesDir(), "autotunnel_cache.json").getAbsolutePath());
+            String relayUrl = AutoTunnelSettings.getRelayUrl(this);
+            if (!relayUrl.isEmpty()) {
+                cmd.add("-relay");
+                cmd.add(relayUrl);
+            }
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.directory(getFilesDir());
+            pb.environment().put("HOME", getFilesDir().getAbsolutePath());
+            pb.environment().put("TMPDIR", getCacheDir().getAbsolutePath());
+            pb.environment().put("GODEBUG", "netdns=go");
+            String caBundle = new File(getFilesDir(), RUNTIME_DIR + "/certs/ca-certificates.crt").getAbsolutePath();
+            pb.environment().put("SSL_CERT_FILE", caBundle);
+            pb.environment().put("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts");
+            pb.redirectErrorStream(true);
+            final Process proc = pb.start();
+            autoTunnelProc = proc;
+            Supervisor.setState("autotunnel", "running", "127.0.0.1:" + AutoTunnelSettings.SOCKS_PORT);
+            final File atLog = new File(getCacheDir(), "autotunnel.log");
+            new Thread(() -> {
+                try (InputStream is = proc.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(atLog, true)) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = is.read(buf)) >= 0) {
+                        fos.write(buf, 0, n);
+                        if (atLog.length() > 512_000) {
+                            try (java.io.RandomAccessFile raf =
+                                         new java.io.RandomAccessFile(atLog, "rw")) {
+                                byte[] tail = new byte[(int) Math.min(128_000, raf.length())];
+                                raf.seek(raf.length() - tail.length);
+                                raf.readFully(tail);
+                                raf.setLength(0);
+                                raf.write(tail);
+                            } catch (Exception ignore) {}
+                        }
+                    }
+                } catch (Exception ignore) {}
+                if (autoTunnelProc == proc && !proc.isAlive()) {
+                    Supervisor.setState("autotunnel", "stopped", "process exited (rc=" + safeExit(proc) + ")");
+                }
+            }, "autotunnel-log").start();
+        } catch (Exception e) {
+            Log.w(TAG, "autoTunnelStart: " + e);
+            Supervisor.setState("autotunnel", "failed", String.valueOf(e));
+        }
+    }
+
+    private void autoTunnelStop() {
+        Process proc = autoTunnelProc;
+        autoTunnelProc = null;
+        if (proc != null) {
+            proc.destroy();
+            try {
+                if (!proc.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly();
+                }
+            } catch (Exception ignore) {
+                try { proc.destroyForcibly(); } catch (Exception ignore2) {}
+            }
+            Supervisor.setState("autotunnel", "stopped", "disabled");
+        }
+        killOrphanAutoTunnel();
+        AutoTunnelClient.invalidateCache();
     }
 
     // -------------------------------------------------- webdesk ()

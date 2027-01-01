@@ -384,29 +384,6 @@
                         android:id="@+id/settings_switch_agent_notify"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Уведомления о завершении ответа"
-                        android:textColor="#F1F3F4"
-                        android:textSize="14sp" />
-
-                    <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="Присылает уведомление, когда агент закончил ответ в фоновом или свёрнутом режиме"
-                        android:textColor="#8E9299"
-                        android:textSize="12sp" />
-
-                    <View
-                        android:layout_width="match_parent"
-                        android:layout_height="1dp"
-                        android:layout_marginTop="12dp"
-                        android:layout_marginBottom="10dp"
-                        android:background="#2A2D35" />
-
-                    <androidx.appcompat.widget.SwitchCompat
-                        android:id="@+id/settings_switch_agent_notify"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
                         android:text="Уведомления о готовности ответа"
                         android:textColor="#F1F3F4"
                         android:textSize="14sp" />
@@ -576,7 +553,124 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Section 5: Account Compatibility -->
+            <!-- Section 5: No-VPN Access -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="4dp"
+                android:layout_marginTop="18dp"
+                android:layout_marginBottom="8dp"
+                android:text="ДОСТУП БЕЗ VPN"
+                android:textColor="#8AB4F8"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:letterSpacing="0.08" />
+
+            <com.google.android.material.card.MaterialCardView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                app:cardBackgroundColor="#1B1D22"
+                app:cardCornerRadius="16dp"
+                app:strokeColor="#2A2D35"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/settings_switch_autotunnel"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Авто-обход блокировок (без VPN)"
+                        android:textColor="#F1F3F4"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Direct-First: при открытом доступе или VPN работает напрямую, при блокировке автоматически подключает зарубежный канал для Google AI"
+                        android:textColor="#8E9299"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/settings_autotunnel_status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="проверка…"
+                        android:textColor="#A8C7FA"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btn_rotate_tunnel"
+                            style="@style/Widget.Material3.Button.TonalButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Сменить сервер" />
+
+                        <Space
+                            android:layout_width="10dp"
+                            android:layout_height="1dp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btn_test_google"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="Тест Google" />
+                    </LinearLayout>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginTop="14dp"
+                        android:layout_marginBottom="10dp"
+                        android:background="#2A2D35" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Свой прокси (необязательно)"
+                        android:textColor="#F1F3F4"
+                        android:textSize="13sp" />
+
+                    <EditText
+                        android:id="@+id/settings_proxy_input"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:hint="socks5://1.2.3.4:1080 или http://host:port"
+                        android:inputType="textUri"
+                        android:singleLine="true"
+                        android:textColor="#F1F3F4"
+                        android:textColorHint="#6C7078"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_save_proxy"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="end"
+                        android:text="Сохранить прокси"
+                        android:textColor="#8AB4F8" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Section 6: Account Compatibility -->
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

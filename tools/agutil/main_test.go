@@ -73,3 +73,28 @@ func TestJqPath(t *testing.T) {
 		t.Fatalf("unexpected jq result: ok=%v val=%v", ok, val)
 	}
 }
+
+func TestJqArrayIterationAndPipes(t *testing.T) {
+	doc := map[string]any{
+		"releases": []any{
+			map[string]any{"tag": "v1.0"},
+			map[string]any{"tag": "v1.1"},
+			map[string]any{"tag": "v1.3"},
+		},
+	}
+
+	got := evalJq(doc, ".releases[] | .tag")
+	if len(got) != 3 || got[0] != "v1.0" || got[1] != "v1.1" || got[2] != "v1.3" {
+		t.Fatalf("unexpected pipe iteration result: %#v", got)
+	}
+
+	got2 := evalJq(doc, ".releases[].tag")
+	if len(got2) != 3 || got2[2] != "v1.3" {
+		t.Fatalf("unexpected inline iteration result: %#v", got2)
+	}
+
+	lenRes := evalJq(doc, ".releases | length")
+	if len(lenRes) != 1 || lenRes[0] != 3 {
+		t.Fatalf("unexpected length result: %#v", lenRes)
+	}
+}

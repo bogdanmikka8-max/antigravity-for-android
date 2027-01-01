@@ -2,13 +2,14 @@ package com.antigravity.client;
 
 import org.junit.Test;
 
+import java.lang.reflect.Method;
 import java.net.URI;
 
 import static org.junit.Assert.*;
 
 /**
  * Unit tests for core Antigravity Android utilities (ProxySettings, RegionPatch,
- * and ChatPersistence filename/validation contracts).
+ * AutoTunnelClient split-routing, UnlockProxy regression guards, and semver parsing).
  */
 public class CoreUnitTests {
 
@@ -36,7 +37,7 @@ public class CoreUnitTests {
 
     @Test
     public void regionPatchGateInvariants() throws Exception {
-        java.lang.reflect.Method gatesMethod = RegionPatch.class.getDeclaredMethod("gates");
+        Method gatesMethod = RegionPatch.class.getDeclaredMethod("gates");
         gatesMethod.setAccessible(true);
         Object[] gates = (Object[]) gatesMethod.invoke(null);
         assertEquals(7, gates.length);
@@ -55,13 +56,60 @@ public class CoreUnitTests {
     }
 
     @Test
+    public void autoTunnelSplitRoutingPredicates() {
+        assertTrue(AutoTunnelClient.isGoogleAiHost("daily-cloudcode-pa.googleapis.com"));
+        assertTrue(AutoTunnelClient.isGoogleAiHost("generativelanguage.googleapis.com"));
+        assertTrue(AutoTunnelClient.isGoogleAiHost("accounts.google.com"));
+        assertTrue(AutoTunnelClient.isGoogleAiHost("antigravity.google"));
+        assertFalse(AutoTunnelClient.isGoogleAiHost("api.github.com"));
+        assertFalse(AutoTunnelClient.isGoogleAiHost("github.com"));
+        assertFalse(AutoTunnelClient.isGoogleAiHost("127.0.0.1"));
+        assertFalse(AutoTunnelClient.isGoogleAiHost(null));
+
+        assertTrue(AutoTunnelClient.isLocalOrLan("127.0.0.1"));
+        assertTrue(AutoTunnelClient.isLocalOrLan("localhost"));
+        assertTrue(AutoTunnelClient.isLocalOrLan("::1"));
+        assertTrue(AutoTunnelClient.isLocalOrLan("192.168.1.15"));
+        assertTrue(AutoTunnelClient.isLocalOrLan("10.0.0.2"));
+        assertTrue(AutoTunnelClient.isLocalOrLan("172.16.5.4"));
+        assertTrue(AutoTunnelClient.isLocalOrLan("172.31.255.1"));
+        assertFalse(AutoTunnelClient.isLocalOrLan("172.32.0.1"));
+        assertFalse(AutoTunnelClient.isLocalOrLan("8.8.8.8"));
+        assertFalse(AutoTunnelClient.isLocalOrLan("daily-cloudcode-pa.googleapis.com"));
+    }
+
+    @Test
+    public void socketUrlConnectionDeclaresGetResponseCode() throws Exception {
+        Class<?> sockConn = null;
+        for (Class<?> inner : UnlockProxy.class.getDeclaredClasses()) {
+            if ("SocketUrlConnection".equals(inner.getSimpleName())) {
+                sockConn = inner;
+                break;
+            }
+        }
+        assertNotNull("UnlockProxy.SocketUrlConnection must exist", sockConn);
+        Method m = sockConn.getDeclaredMethod("getResponseCode");
+        assertEquals(int.class, m.getReturnType());
+    }
+
+    @Test
+    public void unlockProxyRewriteJsonStripsGeoTiers() {
+        String raw = "{\"ineligibleTiers\":[{\"reasonCode\":\"UNSUPPORTED_LOCATION\",\"tierId\":\"free-tier\"}]}";
+        String out = UnlockProxy.rewriteJson(raw);
+        assertNotNull(out);
+        assertFalse(out.contains("UNSUPPORTED_LOCATION"));
+    }
+
+    @Test
     public void semverVersionComparison() {
         int v100 = SettingsActivity.parseVersionNumber("v1.0");
         int v101 = SettingsActivity.parseVersionNumber("v1.0.1");
         int v110 = SettingsActivity.parseVersionNumber("v1.1");
+        int v130 = SettingsActivity.parseVersionNumber("v1.3");
         int v200 = SettingsActivity.parseVersionNumber("v2.0");
         assertTrue(v100 < v101);
         assertTrue(v101 < v110);
-        assertTrue(v110 < v200);
+        assertTrue(v110 < v130);
+        assertTrue(v130 < v200);
     }
 }
