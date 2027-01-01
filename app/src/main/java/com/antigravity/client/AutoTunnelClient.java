@@ -228,6 +228,53 @@ final class AutoTunnelClient {
         new Thread(() -> postQuiet("/fail"), "autotunnel-fail").start();
     }
 
+    /** Fetches the discovered server pool for manual selection. */
+    static org.json.JSONArray fetchNodes() {
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL("http://127.0.0.1:" + AutoTunnelSettings.CONTROL_PORT + "/nodes");
+            c = (HttpURLConnection) u.openConnection(Proxy.NO_PROXY);
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(2000);
+            c.setRequestMethod("GET");
+            if (c.getResponseCode() == 200) {
+                JSONObject obj = new JSONObject(readAll(c.getInputStream()));
+                org.json.JSONArray arr = obj.optJSONArray("nodes");
+                if (arr != null) return arr;
+            }
+        } catch (Exception ignore) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        return new org.json.JSONArray();
+    }
+
+    /** Switches ag-autotunnel to the selected pool index. */
+    static boolean selectNode(int idx) {
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL("http://127.0.0.1:" + AutoTunnelSettings.CONTROL_PORT + "/select?idx=" + idx);
+            c = (HttpURLConnection) u.openConnection(Proxy.NO_PROXY);
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(12_000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.getOutputStream().close();
+            boolean ok = false;
+            if (c.getResponseCode() == 200) {
+                JSONObject obj = new JSONObject(readAll(c.getInputStream()));
+                ok = obj.optBoolean("ok", false);
+            }
+            invalidateCache();
+            fetchStatus();
+            return ok;
+        } catch (Exception ignore) {
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     /** Triggers a direct-vs-bypass re-probe (e.g. Wi-Fi <-> 4G or VPN toggled). */
     static void reprobeAsync() {
         invalidateCache();

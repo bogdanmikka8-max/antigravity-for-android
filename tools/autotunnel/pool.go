@@ -74,11 +74,12 @@ type TunnelManager struct {
 	activeRelay *RelayClient
 	pool        []Node // top verified fastest nodes
 	poolIdx     int
-	country     string
-	latencyMs   int
-	lastProbe   time.Time
-	lastTraffic time.Time
-	searching   bool
+	country       string
+	latencyMs     int
+	lastProbe     time.Time
+	lastTraffic   time.Time
+	watchdogFails int
+	searching     bool
 }
 
 func NewTunnelManager(cachePath, relayURL string) *TunnelManager {
@@ -163,13 +164,29 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 		res := ProbeGoogleAI(tctx, dialFn)
 		cancel()
 		if !res.OK {
-			log.Printf("[autotunnel] watchdog: active node failed (%s), rotating…", res.Error)
-			m.Rotate(ctx, true)
+			m.mu.Lock()
+			m.watchdogFails++
+			fails := m.watchdogFails
+			m.mu.Unlock()
+			if fails >= 2 {
+				log.Printf("[autotunnel] watchdog: %d consecutive failures (%s), rotating…", fails, res.Error)
+				m.mu.Lock()
+				m.watchdogFails = 0
+				m.mu.Unlock()
+				m.Rotate(ctx, true)
+			} else {
+				log.Printf("[autotunnel] watchdog: transient failure %d/2 (%s), keeping node", fails, res.Error)
+			}
 		} else {
 			m.mu.Lock()
+			m.watchdogFails = 0
 			m.latencyMs = res.LatencyMs
 			m.lastProbe = time.Now()
+			needTopUp := len(m.pool) < 5 && !m.searching
 			m.mu.Unlock()
+			if needTopUp {
+				go m.topUpPool(ctx)
+			}
 		}
 	}
 }
@@ -250,6 +267,156 @@ func (m *TunnelManager) Rotate(ctx context.Context, forceBypass bool) bool {
 	ok := m.ready
 	m.mu.RUnlock()
 	return ok
+}
+
+// Nodes returns the current pool snapshot for manual selection in the UI.
+func (m *TunnelManager) Nodes() []map[string]any {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]map[string]any, 0, len(m.pool))
+	for i, n := range m.pool {
+		out = append(out, map[string]any{
+			"index":     i,
+			"name":      n.DisplayName(),
+			"country":   n.Country,
+			"latencyMs": n.LatencyMs,
+			"active":    i == m.poolIdx && m.mode == "autopool",
+		})
+	}
+	return out
+}
+
+// SelectNode switches immediately to pool[idx] if healthy.
+func (m *TunnelManager) SelectNode(ctx context.Context, idx int) bool {
+	m.mu.RLock()
+	if idx < 0 || idx >= len(m.pool) {
+		m.mu.RUnlock()
+		return false
+	}
+	cand := m.pool[idx]
+	m.mu.RUnlock()
+	if m.tryActivateNode(ctx, cand) {
+		m.mu.Lock()
+		m.poolIdx = idx
+		m.watchdogFails = 0
+		m.mu.Unlock()
+		return true
+	}
+	return false
+}
+
+// topUpPool silently searches for backup servers when poolSize < 5 without
+// disrupting the active tunnel.
+func (m *TunnelManager) topUpPool(ctx context.Context) {
+	m.mu.Lock()
+	if m.searching || len(m.pool) >= 5 {
+		m.mu.Unlock()
+		return
+	}
+	m.searching = true
+	existing := make(map[string]bool, len(m.pool))
+	for _, n := range m.pool {
+		existing[n.Key()] = true
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.searching = false
+		m.mu.Unlock()
+	}()
+
+	candidates := fetchCandidates(ctx, defaultFeeds, 180)
+	if len(candidates) == 0 {
+		return
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Score() > candidates[j].Score()
+	})
+	if len(candidates) > 60 {
+		candidates = candidates[:60]
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	results := make(chan Node, 8)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+
+	for _, c := range candidates {
+		if existing[c.Key()] {
+			continue
+		}
+		wg.Add(1)
+		go func(n Node) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-probeCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			tcpConn, tcpErr := (&net.Dialer{Timeout: 2000 * time.Millisecond}).DialContext(
+				probeCtx, "tcp", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
+			if tcpErr != nil {
+				return
+			}
+			_ = tcpConn.Close()
+			inst, err := buildXrayInstance(n)
+			if err != nil {
+				return
+			}
+			if err := inst.Start(); err != nil {
+				_ = inst.Close()
+				return
+			}
+			dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+				dest, err := xnet.ParseDestination("tcp:" + addr)
+				if err != nil {
+					return nil, err
+				}
+				return xraycore.Dial(dctx, inst, dest)
+			}
+			tctx, tcancel := context.WithTimeout(probeCtx, 7*time.Second)
+			r := ProbeGoogleAI(tctx, dialFn)
+			tcancel()
+			_ = inst.Close()
+			if r.OK {
+				n.Country = r.Country
+				n.LatencyMs = r.LatencyMs
+				n.LastOKUnix = time.Now().Unix()
+				select {
+				case results <- n:
+				default:
+				}
+			}
+		}(c)
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var added []Node
+	for n := range results {
+		added = append(added, n)
+		if len(added) >= 5 {
+			cancel()
+			break
+		}
+	}
+	if len(added) == 0 {
+		return
+	}
+	m.mu.Lock()
+	for _, n := range added {
+		if !existing[n.Key()] && len(m.pool) < 12 {
+			existing[n.Key()] = true
+			m.pool = append(m.pool, n)
+		}
+	}
+	m.saveCacheLocked()
+	m.mu.Unlock()
+	log.Printf("[autotunnel] background top-up added %d backup node(s) (poolSize=%d)", len(added), len(m.pool))
 }
 
 func (m *TunnelManager) Dial(ctx context.Context, network, addr string) (net.Conn, error) {

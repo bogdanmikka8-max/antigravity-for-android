@@ -136,6 +136,7 @@ public class SettingsActivity extends AppCompatActivity {
 
         findViewById(R.id.btn_rotate_tunnel).setOnClickListener(v -> rotateTunnelNow());
         findViewById(R.id.btn_test_google).setOnClickListener(v -> testGoogleConnectivity());
+        findViewById(R.id.btn_pick_node).setOnClickListener(v -> openNodePicker());
         findViewById(R.id.btn_save_proxy).setOnClickListener(v -> saveCustomProxy());
         proxyInput.setText(ProxySettings.get(this));
 
@@ -382,6 +383,44 @@ public class SettingsActivity extends AppCompatActivity {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
             });
         }, "test-google").start();
+    }
+
+    private void openNodePicker() {
+        new Thread(() -> {
+            org.json.JSONArray nodes = AutoTunnelClient.fetchNodes();
+            runOnUiThread(() -> {
+                if (nodes == null || nodes.length() == 0) {
+                    Toast.makeText(this, "Пул серверов пуст — нажмите «Сменить сервер»", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                String[] labels = new String[nodes.length()];
+                int[] indices = new int[nodes.length()];
+                for (int i = 0; i < nodes.length(); i++) {
+                    org.json.JSONObject n = nodes.optJSONObject(i);
+                    indices[i] = n != null ? n.optInt("index", i) : i;
+                    String name = n != null ? n.optString("name", "node") : "node";
+                    int ms = n != null ? n.optInt("latencyMs", 0) : 0;
+                    boolean active = n != null && n.optBoolean("active", false);
+                    labels[i] = name + (ms > 0 ? " · " + ms + " мс" : "") + (active ? " ✓" : "");
+                }
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("Выбор сервера")
+                        .setItems(labels, (d, which) -> {
+                            int targetIdx = indices[which];
+                            autoTunnelStatus.setText("подключение к " + labels[which] + "…");
+                            new Thread(() -> {
+                                boolean ok = AutoTunnelClient.selectNode(targetIdx);
+                                String line = AutoTunnelClient.summaryLine(AutoTunnelSettings.isEnabled(this));
+                                runOnUiThread(() -> {
+                                    autoTunnelStatus.setText(line);
+                                    Toast.makeText(this, ok ? "Сервер переключён" : "Сервер недоступен", Toast.LENGTH_SHORT).show();
+                                });
+                            }, "autotunnel-select").start();
+                        })
+                        .setNegativeButton("Отмена", null)
+                        .show();
+            });
+        }, "autotunnel-nodes").start();
     }
 
     private void saveCustomProxy() {

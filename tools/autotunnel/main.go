@@ -45,6 +45,28 @@ func main() {
 		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 		_ = json.NewEncoder(w).Encode(mgr.Status())
 	})
+	mux.HandleFunc("/nodes", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"nodes": mgr.Nodes()})
+	})
+	mux.HandleFunc("/select", func(w http.ResponseWriter, r *http.Request) {
+		idx := -1
+		if s := r.URL.Query().Get("idx"); s != "" {
+			for i := 0; i < len(s); i++ {
+				if s[i] < '0' || s[i] > '9' {
+					idx = -1
+					break
+				}
+				if idx < 0 {
+					idx = 0
+				}
+				idx = idx*10 + int(s[i]-'0')
+			}
+		}
+		ok := mgr.SelectNode(ctx, idx)
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": ok, "status": mgr.Status()})
+	})
 	mux.HandleFunc("/reprobe", func(w http.ResponseWriter, r *http.Request) {
 		refreshAndroidDNS()
 		go mgr.Reprobe(ctx, false)

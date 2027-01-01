@@ -633,6 +633,15 @@
                             android:text="Тест Google" />
                     </LinearLayout>
 
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_pick_node"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Выбрать сервер из списка"
+                        android:textColor="#8AB4F8" />
+
                     <View
                         android:layout_width="match_parent"
                         android:layout_height="1dp"
