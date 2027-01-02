@@ -82,6 +82,7 @@ public class SettingsActivity extends AppCompatActivity {
     private volatile String latestReleaseUrl = RELEASES_URL;
     private volatile String latestApkUrl = null;
     private volatile String latestShaUrl = null;
+    private androidx.activity.result.ActivityResultLauncher<String[]> zipImportPicker;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -133,12 +134,20 @@ public class SettingsActivity extends AppCompatActivity {
 
         findViewById(R.id.btn_backup_chats_now).setOnClickListener(v -> backupChatsNow());
         findViewById(R.id.btn_restore_chats_now).setOnClickListener(v -> restoreChatsNow());
+        findViewById(R.id.btn_export_chats_zip).setOnClickListener(v -> exportChatsZipNow());
+        zipImportPicker = registerForActivityResult(
+                new androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+                uri -> { if (uri != null) importChatsZipFromUri(uri); });
+        findViewById(R.id.btn_import_chats_zip).setOnClickListener(v ->
+                zipImportPicker.launch(new String[]{"application/zip", "application/octet-stream", "*/*"}));
 
         findViewById(R.id.btn_rotate_tunnel).setOnClickListener(v -> rotateTunnelNow());
         findViewById(R.id.btn_test_google).setOnClickListener(v -> testGoogleConnectivity());
         findViewById(R.id.btn_pick_node).setOnClickListener(v -> openNodePicker());
         findViewById(R.id.btn_save_proxy).setOnClickListener(v -> saveCustomProxy());
-        proxyInput.setText(ProxySettings.get(this));
+        String savedCustom = !ProxySettings.get(this).isEmpty()
+                ? ProxySettings.get(this) : AutoTunnelSettings.getRelayUrl(this);
+        proxyInput.setText(savedCustom);
 
         setupSwitches();
         setupCollapsible(R.id.header_section_power, R.id.content_section_power, "ПАМЯТЬ И БАТАРЕЯ");
@@ -439,15 +448,40 @@ public class SettingsActivity extends AppCompatActivity {
 
     private void saveCustomProxy() {
         String raw = proxyInput.getText().toString().trim();
+        if (raw.isEmpty()) {
+            ProxySettings.set(this, "");
+            AutoTunnelSettings.setRelayUrl(this, "");
+            ConnectRelay.clearNetworkCaches();
+            new Thread(() -> {
+                CoreService.syncAutoTunnel(this);
+                refreshAutoTunnelStatusAsync();
+            }, "settings-clear-custom").start();
+            Toast.makeText(this, "Очищено — включён авто-режим", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (AutoTunnelSettings.isPersonalTunnelInput(raw)) {
+            ProxySettings.set(this, "");
+            AutoTunnelSettings.setRelayUrl(this, raw);
+            AutoTunnelSettings.setEnabled(this, true);
+            switchAutoTunnel.setChecked(true);
+            ConnectRelay.clearNetworkCaches();
+            autoTunnelStatus.setText("подключение к личному серверу/подписке…");
+            new Thread(() -> {
+                CoreService.syncAutoTunnel(this);
+                refreshAutoTunnelStatusAsync();
+            }, "settings-personal-vpn").start();
+            Toast.makeText(this, "Личный ключ / подписка сохранены", Toast.LENGTH_SHORT).show();
+            return;
+        }
         String err = ProxySettings.validate(raw);
         if (err != null) {
             Toast.makeText(this, err, Toast.LENGTH_LONG).show();
             return;
         }
+        AutoTunnelSettings.setRelayUrl(this, "");
         ProxySettings.set(this, raw);
         ConnectRelay.clearNetworkCaches();
-        Toast.makeText(this, raw.isEmpty() ? "Прокси очищен (Direct-First)" : "Прокси сохранён",
-                Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Прокси сохранён", Toast.LENGTH_SHORT).show();
         refreshAutoTunnelStatusAsync();
     }
 
@@ -612,6 +646,59 @@ public class SettingsActivity extends AppCompatActivity {
                             refreshAll();
                         });
                     }, "settings-chat-restore").start();
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void exportChatsZipNow() {
+        if (!ScratchRedirect.hasAccess(this)) {
+            requestAllFilesAccess();
+            return;
+        }
+        Toast.makeText(this, "Создаю архив чатов…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                File zip = ChatPersistence.exportChatsToZip(this);
+                runOnUiThread(() -> Toast.makeText(this,
+                        "Сохранено: Download/Antigravity/" + zip.getName(),
+                        Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        "Ошибка экспорта: " + e.getMessage(),
+                        Toast.LENGTH_LONG).show());
+            }
+        }, "settings-chat-zip-export").start();
+    }
+
+    private void importChatsZipFromUri(Uri uri) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Импортировать чаты из .zip?")
+                .setMessage("Архив будет проверен на целостность, чаты восстановятся, а движок перезапустится.")
+                .setPositiveButton("Импортировать", (d, w) -> {
+                    Toast.makeText(this, "Проверяю и импортирую архив…", Toast.LENGTH_SHORT).show();
+                    new Thread(() -> {
+                        stopService(new Intent(this, CoreService.class));
+                        try { Thread.sleep(1000); } catch (InterruptedException ignore) {}
+                        String res;
+                        try (InputStream in = getContentResolver().openInputStream(uri)) {
+                            if (in == null) throw new IllegalStateException("Не удалось открыть файл");
+                            res = ChatPersistence.importChatsFromZip(this, in);
+                        } catch (Exception e) {
+                            res = "error: " + e.getMessage();
+                        }
+                        final String finalRes = res;
+                        runOnUiThread(() -> {
+                            Toast.makeText(this,
+                                    finalRes.startsWith("ok") ? "Чаты импортированы, запускаю движок…"
+                                            : "Ошибка импорта: " + finalRes,
+                                    Toast.LENGTH_LONG).show();
+                            Intent svc = new Intent(this, CoreService.class);
+                            if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
+                            else startService(svc);
+                            refreshAll();
+                        });
+                    }, "settings-chat-zip-import").start();
                 })
                 .setNegativeButton("Отмена", null)
                 .show();

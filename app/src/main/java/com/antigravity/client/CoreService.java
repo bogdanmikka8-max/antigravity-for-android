@@ -46,6 +46,7 @@ public class CoreService extends Service {
     static final int RELAY_UI_PORT = 45160;
     static final String RUNTIME_DIR = "runtime";
     static final String ACTION_RESTART = "com.antigravity.client.ACTION_RESTART";
+    static final String ACTION_ROTATE_TUNNEL = "com.antigravity.client.ACTION_ROTATE_TUNNEL";
 
     /** LS flags mirroring the desktop standalone launch (proven in sandbox). */
     private static final String[] LS_ARGS = {
@@ -105,6 +106,16 @@ public class CoreService extends Service {
         registerNetworkWatch();
         if (intent != null && ACTION_RESTART.equals(intent.getAction()) && started.get()) {
             new Thread(this::restartEngineNow, "core-manual-restart").start();
+            return START_STICKY;
+        }
+        if (intent != null && ACTION_ROTATE_TUNNEL.equals(intent.getAction())) {
+            new Thread(() -> {
+                AutoTunnelClient.rotateNode(true);
+                try {
+                    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) nm.notify(1, buildNotification());
+                } catch (Exception ignore) {}
+            }, "notif-rotate-tunnel").start();
             return START_STICKY;
         }
         Supervisor.setState("engine", "starting", "service start");
@@ -253,6 +264,7 @@ public class CoreService extends Service {
             cleanupLegacyFiles();
             emit("installing", "Распаковка движка (первый запуск ~1-2 мин)…");
             installRuntime();
+            verifyAndHealRuntime();
 
             // redirect the agent scratch dir into the public Download
             // folder (symlink) BEFORE the engine starts, so workspace files
@@ -505,7 +517,7 @@ public class CoreService extends Service {
         // change our lightweight tools (pkg/webdesk/curl/agutil) finish in ~1-2s
         // instead of re-decompressing the 246 MB engine.gzip every time.
         String wantEngine = "2.43.1-patchelf2";
-        String want = "2.43.1-v2.0";
+        String want = "2.43.1-v2.1";
 
         String curInstalled = readString(marker);
         boolean hasCore = coreFile.isFile() && coreFile.length() > 100_000_000L;
@@ -559,6 +571,34 @@ public class CoreService extends Service {
         restorePkgShims(binDir);     // re-link installed usr/glibc/bin tools
         writeString(engineMarker, wantEngine);
         writeString(marker, want);
+    }
+
+    /** Self-heals missing or corrupted runtime binaries on startup without touching chats/packages. */
+    private void verifyAndHealRuntime() throws IOException {
+        File runtimeDir = new File(getFilesDir(), RUNTIME_DIR);
+        File binDir = new File(runtimeDir, "bin");
+        File libDir = new File(runtimeDir, "lib");
+        File coreFile = new File(binDir, "liblanguage_server.so");
+        File ldFile = new File(libDir, "ld-linux-aarch64.so.1");
+        File tunnelFile = new File(binDir, "ag-autotunnel");
+        File caFile = new File(runtimeDir, "certs/ca-certificates.crt");
+
+        boolean healthy = coreFile.isFile() && coreFile.length() > 100_000_000L
+                && ldFile.isFile() && tunnelFile.isFile()
+                && caFile.isFile() && caFile.length() > 10_000L;
+        if (healthy) {
+            if (!coreFile.canExecute()) coreFile.setExecutable(true, false);
+            if (!ldFile.canExecute()) ldFile.setExecutable(true, false);
+            if (!tunnelFile.canExecute()) tunnelFile.setExecutable(true, false);
+            return;
+        }
+        Supervisor.event("warn", "runtime", "integrity check failed — self-healing runtime");
+        emit("installing", "Восстановление целостности движка…");
+        //noinspection ResultOfMethodCallIgnored
+        new File(runtimeDir, ".installed").delete();
+        //noinspection ResultOfMethodCallIgnored
+        new File(runtimeDir, ".engine_version").delete();
+        installRuntime();
     }
 
     /** Regenerates runtime/bin launchers for usr/glibc packages after runtime upgrade. */
@@ -1159,12 +1199,21 @@ public class CoreService extends Service {
                 .setOnlyAlertOnce(true)
                 .addAction(0, "Настройки", settingsPi);
 
-        String localWebdesk = currentLocalWebdeskUrl();
-        if (localWebdesk != null) {
-            Intent wd = new Intent(Intent.ACTION_VIEW, Uri.parse(localWebdesk));
-            wd.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            PendingIntent wdPi = PendingIntent.getActivity(this, 13, wd, piFlags);
-            b.addAction(0, "webdesk", wdPi);
+        if (AutoTunnelSettings.isEnabled(this)) {
+            Intent rotIntent = new Intent(this, CoreService.class);
+            rotIntent.setAction(ACTION_ROTATE_TUNNEL);
+            PendingIntent rotPi = Build.VERSION.SDK_INT >= 26
+                    ? PendingIntent.getForegroundService(this, 14, rotIntent, piFlags)
+                    : PendingIntent.getService(this, 14, rotIntent, piFlags);
+            b.addAction(0, "Сменить VPN", rotPi);
+        } else {
+            String localWebdesk = currentLocalWebdeskUrl();
+            if (localWebdesk != null) {
+                Intent wd = new Intent(Intent.ACTION_VIEW, Uri.parse(localWebdesk));
+                wd.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                PendingIntent wdPi = PendingIntent.getActivity(this, 13, wd, piFlags);
+                b.addAction(0, "webdesk", wdPi);
+            }
         }
         b.addAction(0, "Перезапуск", restartPi);
         return b.build();

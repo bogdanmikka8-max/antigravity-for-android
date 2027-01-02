@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,24 +66,65 @@ var defaultFeeds = []string{
 	"https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/shadowsocks.txt",
 }
 
+// European regions prioritized for lower latency & faster AI streaming.
+var preferredEUCountries = map[string]bool{
+	"DE": true, "NL": true, "FI": true, "PL": true, "CH": true, "GB": true,
+	"SE": true, "FR": true, "AT": true, "CZ": true, "NO": true, "DK": true, "IE": true,
+}
+
+func effectiveLatencyMs(n Node) int {
+	if n.LatencyMs <= 0 {
+		return 999999
+	}
+	ms := n.LatencyMs
+	if preferredEUCountries[strings.ToUpper(strings.TrimSpace(n.Country))] {
+		ms -= 250
+		if ms < 1 {
+			ms = 1
+		}
+	}
+	return ms
+}
+
+func isSubscriptionURL(raw string) bool {
+	u := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		return false
+	}
+	return !strings.Contains(u, "/tunnel")
+}
+
+func shouldSmartUpgrade(activeLatencyMs int, best Node, activeKey string, sinceTraffic time.Duration) bool {
+	if sinceTraffic < 15*time.Second {
+		return false
+	}
+	if activeLatencyMs < 2000 || best.LatencyMs <= 0 || best.Key() == activeKey {
+		return false
+	}
+	return best.LatencyMs <= 900 && best.LatencyMs*2 <= activeLatencyMs
+}
+
 type TunnelManager struct {
 	mu        sync.RWMutex
 	cachePath string
 	relayURL  string
 
-	mode        string // probing | direct | searching | relay | autopool
-	ready       bool
-	detail      string
-	activeNode  *Node
-	activeInst  *xraycore.Instance
-	activeRelay *RelayClient
-	pool        []Node // top verified fastest nodes
-	poolIdx     int
-	country       string
-	latencyMs     int
-	lastProbe     time.Time
-	lastTraffic   time.Time
-	watchdogFails int
+	mode           string // probing | direct | searching | relay | autopool
+	ready          bool
+	detail         string
+	activeNode     *Node
+	activeInst     *xraycore.Instance
+	activeRelay    *RelayClient
+	pool           []Node // top verified fastest nodes
+	poolIdx        int
+	country        string
+	latencyMs      int
+	latencySum     int64
+	latencyCount   int64
+	failovers      int
+	lastProbe      time.Time
+	lastTraffic    time.Time
+	watchdogFails  int
 	connectedSince time.Time
 	lastDirectFail time.Time
 	nodeFails      map[string]int
@@ -108,15 +150,21 @@ func (m *TunnelManager) Status() map[string]any {
 	if m.activeNode != nil {
 		activeName = m.activeNode.DisplayName()
 	}
+	avgLatency := 0
+	if m.latencyCount > 0 {
+		avgLatency = int(m.latencySum / m.latencyCount)
+	}
 	return map[string]any{
-		"mode":       m.mode,
-		"ready":      m.ready,
-		"detail":     m.detail,
-		"activeNode": activeName,
-		"country":    m.country,
-		"latencyMs":  m.latencyMs,
-		"poolSize":   len(m.pool),
-		"uptimeSec":  func() int64 { if m.ready && !m.connectedSince.IsZero() { return int64(time.Since(m.connectedSince).Seconds()) }; return 0 }(),
+		"mode":         m.mode,
+		"ready":        m.ready,
+		"detail":       m.detail,
+		"activeNode":   activeName,
+		"country":      m.country,
+		"latencyMs":    m.latencyMs,
+		"avgLatencyMs": avgLatency,
+		"failovers":    m.failovers,
+		"poolSize":     len(m.pool),
+		"uptimeSec":    func() int64 { if m.ready && !m.connectedSince.IsZero() { return int64(time.Since(m.connectedSince).Seconds()) }; return 0 }(),
 	}
 }
 
@@ -181,6 +229,7 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 				log.Printf("[autotunnel] watchdog: %d consecutive failures (%s), rotating…", fails, res.Error)
 				m.mu.Lock()
 				m.watchdogFails = 0
+				m.failovers++
 				if m.activeNode != nil {
 					m.recordNodeFailLocked(m.activeNode.Key())
 				}
@@ -190,12 +239,31 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 				log.Printf("[autotunnel] watchdog: transient failure %d/2 (%s), keeping node", fails, res.Error)
 			}
 		} else {
+			var upgradeCand *Node
 			m.mu.Lock()
 			m.watchdogFails = 0
 			m.latencyMs = res.LatencyMs
+			m.latencySum += int64(res.LatencyMs)
+			m.latencyCount++
 			m.lastProbe = time.Now()
 			needTopUp := len(m.pool) < 5 && !m.searching
+			if len(m.pool) > 0 && m.activeNode != nil {
+				sinceT := time.Minute
+				if !m.lastTraffic.IsZero() {
+					sinceT = time.Since(m.lastTraffic)
+				}
+				best := m.pool[0]
+				if shouldSmartUpgrade(res.LatencyMs, best, m.activeNode.Key(), sinceT) {
+					c := best
+					upgradeCand = &c
+				}
+			}
 			m.mu.Unlock()
+			if upgradeCand != nil {
+				log.Printf("[autotunnel] smart speed upgrade: %dms -> %s (%dms)",
+					res.LatencyMs, upgradeCand.DisplayName(), upgradeCand.LatencyMs)
+				m.tryActivateNode(ctx, *upgradeCand)
+			}
 			if needTopUp {
 				go m.topUpPool(ctx)
 			}
@@ -231,7 +299,7 @@ func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
 		}
 	}
 
-	// Priority 2: personal/project WebSocket relay or node URI (vless://, trojan://, ss://, vmess://)
+	// Priority 2: personal key (vless://, trojan://, ss://, vmess://), subscription URL, or WSS relay
 	if m.relayURL != "" {
 		if node, err := ParseNodeURI(m.relayURL); err == nil {
 			m.setState("searching", false, "подключение к личному серверу…")
@@ -239,6 +307,16 @@ func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
 				return
 			}
 			log.Printf("[autotunnel] personal node %s failed", node.Host)
+		} else if isSubscriptionURL(m.relayURL) {
+			m.setState("searching", false, "загрузка личной подписки…")
+			subNodes := fetchCandidates(ctx, []string{m.relayURL}, 30)
+			for i := 0; i < len(subNodes) && i < 10; i++ {
+				if m.tryActivateNode(ctx, subNodes[i]) {
+					log.Printf("[autotunnel] personal subscription node activated: %s", subNodes[i].Host)
+					return
+				}
+			}
+			log.Printf("[autotunnel] personal subscription had no reachable nodes (%d fetched)", len(subNodes))
 		} else if rc, err := ParseRelayURL(m.relayURL); err == nil {
 			m.setState("searching", false, "подключение к релею…")
 			res := ProbeGoogleAI(ctx, rc.Dial)
@@ -476,14 +554,16 @@ func (m *TunnelManager) topUpPool(ctx context.Context) {
 			m.pool = append(m.pool, n)
 		}
 	}
-	sort.Slice(m.pool, func(i, j int) bool {
-		if m.pool[i].LatencyMs <= 0 { return false }
-		if m.pool[j].LatencyMs <= 0 { return true }
-		return m.pool[i].LatencyMs < m.pool[j].LatencyMs
-	})
+	m.sortPoolLocked()
 	m.saveCacheLocked()
 	m.mu.Unlock()
 	log.Printf("[autotunnel] background top-up added %d backup node(s) (poolSize=%d)", len(added), len(m.pool))
+}
+
+func (m *TunnelManager) sortPoolLocked() {
+	sort.Slice(m.pool, func(i, j int) bool {
+		return effectiveLatencyMs(m.pool[i]) < effectiveLatencyMs(m.pool[j])
+	})
 }
 
 func (m *TunnelManager) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -665,6 +745,8 @@ func (m *TunnelManager) tryActivateNode(ctx context.Context, n Node) bool {
 	m.ready = true
 	m.country = res.Country
 	m.latencyMs = res.LatencyMs
+	m.latencySum += int64(res.LatencyMs)
+	m.latencyCount++
 	m.detail = fmt.Sprintf("авто-обход: %s (%d мс)", n.DisplayName(), res.LatencyMs)
 	m.lastProbe = time.Now()
 	m.connectedSince = time.Now()

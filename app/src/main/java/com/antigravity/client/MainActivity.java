@@ -90,6 +90,8 @@ public class MainActivity extends AppCompatActivity implements CoreService.Liste
     /** v40: prevents redundant WebView reloads when returning to an already-open chat. */
     private volatile boolean uiLoaded = false;
     private volatile String loadedCsrf = null;
+    private int webRecoveryCount = 0;
+    private long webRecoveryWindowStart = 0L;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -924,12 +926,44 @@ public class MainActivity extends AppCompatActivity implements CoreService.Liste
                 return true;
             }
 
+            /** Auto-recovers local Hub WebView if loopback drops after Doze or network handover. */
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest req,
+                    android.webkit.WebResourceError err) {
+                super.onReceivedError(view, req, err);
+                if (req == null || !req.isForMainFrame()) return;
+                Uri u = req.getUrl();
+                String host = u != null && u.getHost() != null ? u.getHost() : "";
+                if (!host.equals("127.0.0.1") && !host.equals("localhost")) return;
+                scheduleWebViewRecovery();
+            }
+
             /** show scratch paths as the public Download location. */
             @Override
             public void onPageFinished(WebView view, String url) {
+                webRecoveryCount = 0;
                 injectPathRewrite();
             }
         });
+    }
+
+    private void scheduleWebViewRecovery() {
+        long now = System.currentTimeMillis();
+        if (now - webRecoveryWindowStart > 30_000L) {
+            webRecoveryWindowStart = now;
+            webRecoveryCount = 0;
+        }
+        if (webRecoveryCount >= 3 || isFinishing()) return;
+        webRecoveryCount++;
+        Log.w(TAG, "local Hub WebView error — auto-recovery attempt " + webRecoveryCount + "/3");
+        mainHandler.postDelayed(() -> {
+            if (isFinishing() || UiPrefs.isHostMode(MainActivity.this)) return;
+            if (CoreService.isRunning()) {
+                openUi();
+            } else {
+                startCore();
+            }
+        }, 1500L);
     }
 
     /** Extracts filename= from a Content-Disposition header, RFC-ish. */

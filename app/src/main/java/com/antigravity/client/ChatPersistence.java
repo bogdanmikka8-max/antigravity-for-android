@@ -8,9 +8,14 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 /**
  * Persists Antigravity chat history and artifacts in public storage
@@ -250,6 +255,212 @@ public final class ChatPersistence {
             scheduler.shutdownNow();
             scheduler = null;
         }
+    }
+
+    /** Validates that a file starts with the 16-byte SQLite 3 magic header. */
+    static boolean isValidSqliteFile(File f) {
+        if (f == null || !f.isFile() || f.length() < 16) return false;
+        byte[] hdr = new byte[16];
+        try (FileInputStream in = new FileInputStream(f)) {
+            int n = in.read(hdr);
+            if (n < 16) return false;
+            return "SQLite format 3\0".equals(new String(hdr, StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** Exports all chats & artifacts into a portable timestamped .zip in Download/Antigravity. */
+    static File exportChatsToZip(Context ctx) throws IOException {
+        synchronized (LOCK) {
+            if (!ScratchRedirect.hasAccess(ctx)) {
+                throw new IOException("Нет доступа к памяти");
+            }
+            File appData = appDataDir(ctx);
+            if (!hasAnyFiles(new File(appData, "conversations"))) {
+                throw new IOException("Нет чатов для экспорта");
+            }
+            File outDir = new File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "Antigravity");
+            //noinspection ResultOfMethodCallIgnored
+            outDir.mkdirs();
+            String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                    .format(new java.util.Date());
+            File outZip = new File(outDir, "antigravity-chats-" + stamp + ".zip");
+            int added = zipDirectoryTree(appData, outZip);
+            if (added == 0) {
+                throw new IOException("Архив оказался пуст");
+            }
+            return outZip;
+        }
+    }
+
+    /** Package-private helper for unit-tested atomic .zip creation. */
+    static int zipDirectoryTree(File appData, File outZip) throws IOException {
+        File parent = outZip.getParentFile();
+        if (parent != null && !parent.isDirectory()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        File tmp = new File(parent, outZip.getName() + ".tmp");
+        int count = 0;
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tmp))) {
+            for (String dirName : SYNC_DIRS) {
+                File dir = new File(appData, dirName);
+                if (dir.isDirectory()) {
+                    count += addDirToZip(dir, dirName, zos);
+                }
+            }
+            for (String fileName : SYNC_FILES) {
+                File f = new File(appData, fileName);
+                if (f.isFile()) {
+                    addFileToZip(f, fileName, zos);
+                    count++;
+                }
+            }
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw e;
+        }
+        if (!tmp.renameTo(outZip)) {
+            //noinspection ResultOfMethodCallIgnored
+            outZip.delete();
+            if (!tmp.renameTo(outZip)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                throw new IOException("rename failed: " + outZip);
+            }
+        }
+        return count;
+    }
+
+    private static int addDirToZip(File dir, String prefix, ZipOutputStream zos) throws IOException {
+        File[] kids = dir.listFiles();
+        if (kids == null) return 0;
+        int n = 0;
+        for (File f : kids) {
+            String name = f.getName();
+            if (name.equals(".probe") || name.endsWith(".tmp")) continue;
+            String entryName = prefix + "/" + name;
+            if (f.isDirectory()) {
+                n += addDirToZip(f, entryName, zos);
+            } else if (f.isFile()) {
+                addFileToZip(f, entryName, zos);
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void addFileToZip(File f, String entryName, ZipOutputStream zos) throws IOException {
+        ZipEntry entry = new ZipEntry(entryName);
+        entry.setTime(f.lastModified());
+        zos.putNextEntry(entry);
+        byte[] buf = new byte[32768];
+        try (FileInputStream in = new FileInputStream(f)) {
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) zos.write(buf, 0, n);
+            }
+        }
+        zos.closeEntry();
+    }
+
+    /** Imports chats from a .zip stream after verifying integrity and preventing Zip-Slip. */
+    static String importChatsFromZip(Context ctx, InputStream zipIn) {
+        synchronized (LOCK) {
+            try {
+                File appData = appDataDir(ctx);
+                int count = extractChatsZipVerified(zipIn, appData);
+                return "ok: restored " + count + " files";
+            } catch (Exception e) {
+                Log.w(TAG, "zip import failed: " + e);
+                return "error: " + e.getMessage();
+            }
+        }
+    }
+
+    /** Package-private helper for unit-tested safe & verified .zip restore. */
+    static int extractChatsZipVerified(InputStream zipIn, File targetAppData) throws IOException {
+        File stage = new File(targetAppData.getParentFile(), ".zip-import-stage-" + System.nanoTime());
+        if (!stage.mkdirs()) {
+            throw new IOException("mkdir stage failed");
+        }
+        try {
+            String stageCanon = stage.getCanonicalPath() + File.separator;
+            int extracted = 0;
+            byte[] buf = new byte[32768];
+            try (ZipInputStream zis = new ZipInputStream(zipIn)) {
+                ZipEntry entry;
+                while ((entry = zis.getNextEntry()) != null) {
+                    if (entry.isDirectory()) continue;
+                    String rawName = entry.getName().replace('\\', '/');
+                    if (rawName.startsWith("/") || rawName.contains("..")) {
+                        throw new IOException("Небезопасный путь в архиве: " + rawName);
+                    }
+                    File out = new File(stage, rawName);
+                    if (!out.getCanonicalPath().startsWith(stageCanon)) {
+                        throw new IOException("Zip-Slip путь отклонён: " + rawName);
+                    }
+                    File p = out.getParentFile();
+                    if (p != null && !p.isDirectory()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        p.mkdirs();
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(out)) {
+                        int n;
+                        while ((n = zis.read(buf)) >= 0) {
+                            if (n > 0) fos.write(buf, 0, n);
+                        }
+                    }
+                    extracted++;
+                }
+            }
+            if (extracted == 0 || !hasAnyFiles(new File(stage, "conversations"))) {
+                throw new IOException("Архив не содержит чатов Antigravity");
+            }
+            File db = new File(stage, "conversation_summaries.db");
+            if (db.isFile() && !isValidSqliteFile(db)) {
+                throw new IOException("Повреждённая база SQLite в архиве");
+            }
+            //noinspection ResultOfMethodCallIgnored
+            targetAppData.mkdirs();
+            //noinspection ResultOfMethodCallIgnored
+            new File(targetAppData, "conversation_summaries.db-wal").delete();
+            //noinspection ResultOfMethodCallIgnored
+            new File(targetAppData, "conversation_summaries.db-shm").delete();
+
+            int restored = 0;
+            for (String dirName : SYNC_DIRS) {
+                File src = new File(stage, dirName);
+                if (src.isDirectory()) {
+                    restored += copyTreeIncremental(src, new File(targetAppData, dirName));
+                }
+            }
+            for (String fileName : SYNC_FILES) {
+                File src = new File(stage, fileName);
+                if (src.isFile() && copyFileAtomic(src, new File(targetAppData, fileName))) {
+                    restored++;
+                }
+            }
+            return restored;
+        } finally {
+            deleteRecursive(stage);
+        }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) deleteRecursive(k);
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     private static boolean hasAnyFiles(File dir) {

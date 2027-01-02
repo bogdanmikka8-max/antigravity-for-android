@@ -201,6 +201,8 @@ final class AutoTunnelClient {
             if (latencyMs > 0) sb.append(" · ").append(latencyMs).append(" мс");
             long uptimeSec = st.optLong("uptimeSec", 0L);
             if (uptimeSec >= 60) sb.append(" · ").append(uptimeSec / 60).append(" мин");
+            int failovers = st.optInt("failovers", 0);
+            if (failovers > 0) sb.append(" · перекл.: ").append(failovers);
             if (poolSize > 1) sb.append(" (резерв: ").append(poolSize - 1).append(")");
             sb.append(" ✓");
             return sb.toString();

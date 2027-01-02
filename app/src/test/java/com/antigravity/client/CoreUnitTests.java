@@ -108,11 +108,64 @@ public class CoreUnitTests {
         int v130 = SettingsActivity.parseVersionNumber("v1.3");
         int v190 = SettingsActivity.parseVersionNumber("v1.9");
         int v200 = SettingsActivity.parseVersionNumber("v2.0");
+        int v210 = SettingsActivity.parseVersionNumber("v2.1");
         assertTrue(v100 < v101);
         assertTrue(v101 < v110);
         assertTrue(v110 < v130);
         assertTrue(v130 < v190);
         assertTrue(v190 < v200);
+        assertTrue(v200 < v210);
         assertNotNull(AutoTunnelClient.shortBadge());
+    }
+
+    @Test
+    public void personalTunnelInputDetection() {
+        assertTrue(AutoTunnelSettings.isPersonalTunnelInput("vless://uuid@example.com:443?security=reality#EU"));
+        assertTrue(AutoTunnelSettings.isPersonalTunnelInput("trojan://pass@host:443"));
+        assertTrue(AutoTunnelSettings.isPersonalTunnelInput("ss://YWVz@1.2.3.4:8388"));
+        assertTrue(AutoTunnelSettings.isPersonalTunnelInput("vmess://eyJ2IjoiMiJ9"));
+        assertTrue(AutoTunnelSettings.isPersonalTunnelInput("https://sub.example.com/list.txt"));
+        assertFalse(AutoTunnelSettings.isPersonalTunnelInput("socks5://1.2.3.4:1080"));
+        assertFalse(AutoTunnelSettings.isPersonalTunnelInput("http://1.2.3.4:8080"));
+        assertFalse(AutoTunnelSettings.isPersonalTunnelInput("https://worker.workers.dev/tunnel"));
+    }
+
+    @Test
+    public void chatPersistenceZipRoundTripAndSecurity() throws Exception {
+        java.io.File root = java.nio.file.Files.createTempDirectory("ag-zip-test").toFile();
+        java.io.File src = new java.io.File(root, "src");
+        java.io.File conv = new java.io.File(src, "conversations");
+        assertTrue(conv.mkdirs());
+        java.nio.file.Files.write(new java.io.File(conv, "chat1.pb").toPath(), "hello-chat".getBytes());
+        byte[] sqliteHdr = "SQLite format 3\0extra-bytes".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        java.io.File db = new java.io.File(src, "conversation_summaries.db");
+        java.nio.file.Files.write(db.toPath(), sqliteHdr);
+        assertTrue(ChatPersistence.isValidSqliteFile(db));
+
+        java.io.File zipFile = new java.io.File(root, "export.zip");
+        int zipped = ChatPersistence.zipDirectoryTree(src, zipFile);
+        assertEquals(2, zipped);
+
+        java.io.File dst = new java.io.File(root, "dst");
+        try (java.io.FileInputStream fis = new java.io.FileInputStream(zipFile)) {
+            int restored = ChatPersistence.extractChatsZipVerified(fis, dst);
+            assertEquals(2, restored);
+        }
+        assertTrue(new java.io.File(dst, "conversations/chat1.pb").isFile());
+        assertTrue(ChatPersistence.isValidSqliteFile(new java.io.File(dst, "conversation_summaries.db")));
+
+        // Verify Zip-Slip traversal is rejected
+        java.io.ByteArrayOutputStream badBos = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(badBos)) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("../evil.txt"));
+            zos.write("bad".getBytes());
+            zos.closeEntry();
+        }
+        try {
+            ChatPersistence.extractChatsZipVerified(new java.io.ByteArrayInputStream(badBos.toByteArray()), dst);
+            fail("Zip-Slip path must throw IOException");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("путь"));
+        }
     }
 }

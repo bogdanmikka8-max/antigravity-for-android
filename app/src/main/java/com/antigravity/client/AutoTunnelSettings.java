@@ -30,7 +30,29 @@ final class AutoTunnelSettings {
                 .edit().putBoolean(KEY_ENABLED, on).apply();
     }
 
-    /** Optional project/personal WSS or HTTPS relay URL (empty = use built-in defaults/auto-pool). */
+    /**
+     * Returns true if input is a personal VPN URI (vless://, trojan://, ss://, vmess://)
+     * or a subscription URL (http/https without an explicit proxy port and not /tunnel).
+     */
+    static boolean isPersonalTunnelInput(String raw) {
+        if (raw == null) return false;
+        String low = raw.trim().toLowerCase();
+        if (low.startsWith("vless://") || low.startsWith("trojan://")
+                || low.startsWith("ss://") || low.startsWith("vmess://")) {
+            return true;
+        }
+        if ((low.startsWith("https://") || low.startsWith("http://")) && !low.contains("/tunnel")) {
+            try {
+                java.net.URI u = new java.net.URI(raw.trim());
+                return u.getPort() <= 0 && u.getHost() != null && !u.getHost().isEmpty();
+            } catch (Exception ignore) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** Optional project/personal WSS, subscription URL, or node URI (empty = auto-pool). */
     static String getRelayUrl(Context ctx) {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getString(KEY_RELAY_URL, "").trim();
