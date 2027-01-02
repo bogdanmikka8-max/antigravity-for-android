@@ -87,6 +87,13 @@ func (n Node) Score() int {
 	if n.Port == 443 {
 		s += 10
 	}
+	if n.Flow == "xtls-rprx-vision" || n.Flow == "xtls-rprx-vision-udp443" {
+		s += 12
+	}
+	switch n.Network {
+	case "xhttp", "splithttp", "httpupgrade", "grpc":
+		s += 12
+	}
 	up := strings.ToUpper(n.Name)
 	for _, bad := range []string{"🇷🇺", "🇧🇾", "🇨🇳", "🇮🇷", "RUSSIA", "MOSCOW", "BELARUS", "CHINA", "IRAN", "HONG KONG", "🇭🇰"} {
 		if strings.Contains(up, bad) {
@@ -94,10 +101,20 @@ func (n Node) Score() int {
 			break
 		}
 	}
-	for _, good := range []string{"🇩🇪", "🇳🇱", "🇫🇮", "🇺🇸", "🇬🇧", "🇸🇪", "🇵🇱", "🇫🇷", "🇨🇭", "GERMANY", "NETHERLANDS", "FINLAND", "USA", "UNITED STATES", "SWEDEN", "POLAND"} {
-		if strings.Contains(up, good) {
-			s += 15
+	euTagged := false
+	for _, eu := range []string{"🇩🇪", "🇳🇱", "🇫🇮", "🇬🇧", "🇸🇪", "🇵🇱", "🇫🇷", "🇨🇭", "🇦🇹", "🇨🇿", "GERMANY", "NETHERLANDS", "FINLAND", "SWEDEN", "POLAND", "FRANCE", "SWITZERLAND"} {
+		if strings.Contains(up, eu) {
+			s += 25
+			euTagged = true
 			break
+		}
+	}
+	if !euTagged {
+		for _, us := range []string{"🇺🇸", "USA", "UNITED STATES"} {
+			if strings.Contains(up, us) {
+				s += 10
+				break
+			}
 		}
 	}
 	return s
@@ -536,11 +553,28 @@ func BuildXrayJSON(n Node) ([]byte, error) {
 		return nil, fmt.Errorf("unsupported protocol: %s", n.Protocol)
 	}
 
+	outbounds := []any{outbound}
+	// Anti-DPI TLS fragmentation outbound for non-Reality TLS servers: splits
+	// outgoing TLS ClientHello into small segments to bypass stateful SNI DPI.
+	if n.Security == "tls" && n.Protocol != "shadowsocks" {
+		outbounds = append(outbounds, map[string]any{
+			"tag":      "fragment",
+			"protocol": "freedom",
+			"settings": map[string]any{
+				"fragment": map[string]any{
+					"packets":  "tlshello",
+					"length":   "10-30",
+					"interval": "5-15",
+				},
+			},
+		})
+	}
+
 	cfg := map[string]any{
 		"log": map[string]any{
 			"loglevel": "none",
 		},
-		"outbounds": []any{outbound},
+		"outbounds": outbounds,
 	}
 	return json.Marshal(cfg)
 }
@@ -569,6 +603,9 @@ func buildStreamSettings(n Node) map[string]any {
 			rs["spiderX"] = n.SPX
 		}
 		ss["realitySettings"] = rs
+		ss["sockopt"] = map[string]any{
+			"tcpNoDelay": true,
+		}
 	case "tls":
 		ss["security"] = "tls"
 		ts := map[string]any{
@@ -580,6 +617,10 @@ func buildStreamSettings(n Node) map[string]any {
 			ts["alpn"] = strings.Split(n.ALPN, ",")
 		}
 		ss["tlsSettings"] = ts
+		ss["sockopt"] = map[string]any{
+			"dialerProxy": "fragment",
+			"tcpNoDelay":  true,
+		}
 	default:
 		ss["security"] = "none"
 	}

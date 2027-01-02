@@ -300,6 +300,25 @@ final class AutoTunnelClient {
         }
     }
 
+    /** Runs full end-to-end Google AI + Cloud Code + GitHub + IP diagnostics via /diag. */
+    static JSONObject fetchDiag() {
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL("http://127.0.0.1:" + AutoTunnelSettings.CONTROL_PORT + "/diag");
+            c = (HttpURLConnection) u.openConnection(Proxy.NO_PROXY);
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(12_000);
+            c.setRequestMethod("GET");
+            if (c.getResponseCode() == 200) {
+                return new JSONObject(readAll(c.getInputStream()));
+            }
+        } catch (Exception ignore) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        return null;
+    }
+
     /** Triggers a direct-vs-bypass re-probe (e.g. Wi-Fi <-> 4G or VPN toggled). */
     static void reprobeAsync() {
         invalidateCache();

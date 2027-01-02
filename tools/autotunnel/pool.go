@@ -64,6 +64,14 @@ var defaultFeeds = []string{
 	"https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/ss.txt",
 	"https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/vmess.txt",
 	"https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/shadowsocks.txt",
+	"https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/26.txt",
+	"https://cdn.jsdelivr.net/gh/AvenCores/goida-vpn-configs@main/githubmirror/1.txt",
+	"https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless_universal.txt",
+	"https://cdn.jsdelivr.net/gh/zieng2/wl@main/vless_lite.txt",
+	"https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/vless",
+	"https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/trojan",
+	"https://cdn.jsdelivr.net/gh/MahsaNetConfigTopic/config@main/xray_final.txt",
+	"https://fastly.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
 }
 
 // European regions prioritized for lower latency & faster AI streaming.
@@ -167,6 +175,46 @@ func (m *TunnelManager) Status() map[string]any {
 		"poolSize":     len(m.pool),
 		"uptimeSec":    func() int64 { if m.ready && !m.connectedSince.IsZero() { return int64(time.Since(m.connectedSince).Seconds()) }; return 0 }(),
 	}
+}
+
+// Diag runs live end-to-end probes (Gemini + Cloud Code + GitHub + IP/Country)
+// through the active tunnel/direct dialer for the Settings "Тест Google" button.
+func (m *TunnelManager) Diag(ctx context.Context) map[string]any {
+	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var googleRes ProbeResult
+	var ghOK bool
+	var ghMs int
+	var ghErr string
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		googleRes = ProbeGoogleAI(dctx, m.Dial)
+	}()
+	go func() {
+		defer wg.Done()
+		ghOK, ghMs, ghErr = ProbeGitHub(dctx, m.Dial)
+	}()
+	wg.Wait()
+
+	st := m.Status()
+	st["googleOk"] = googleRes.OK
+	st["googleMs"] = googleRes.LatencyMs
+	st["googleError"] = googleRes.Error
+	st["geoBlock"] = googleRes.GeoBlock
+	st["egressIp"] = googleRes.IP
+	if googleRes.Country != "" {
+		st["egressCountry"] = googleRes.Country
+	} else {
+		st["egressCountry"] = st["country"]
+	}
+	st["githubOk"] = ghOK
+	st["githubMs"] = ghMs
+	st["githubError"] = ghErr
+	return st
 }
 
 func (m *TunnelManager) Start(ctx context.Context) {
@@ -933,8 +981,8 @@ func (m *TunnelManager) refreshAndActivate(ctx context.Context) bool {
 			}
 			defer func() { <-sem }()
 
-			// Fast TCP pre-check (2.5s) skips dead nodes before spinning up Xray/TLS.
-			tcpConn, tcpErr := (&net.Dialer{Timeout: 2500 * time.Millisecond}).DialContext(
+			// Fast TCP pre-check (1.8s) skips dead nodes before spinning up Xray/TLS.
+			tcpConn, tcpErr := (&net.Dialer{Timeout: 1800 * time.Millisecond}).DialContext(
 				probeCtx, "tcp", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
 			if tcpErr != nil {
 				return

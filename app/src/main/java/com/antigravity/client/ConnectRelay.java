@@ -282,7 +282,7 @@ final class ConnectRelay {
                     } catch (IOException tunnelErr) {
                         AutoTunnelClient.notifyFailureAsync();
                         if (attempt == 0) {
-                            try { Thread.sleep(800); } catch (InterruptedException ignore) {}
+                            try { Thread.sleep(350); } catch (InterruptedException ignore) {}
                             AutoTunnelClient.invalidateCache();
                         }
                         throw tunnelErr;
@@ -294,6 +294,7 @@ final class ConnectRelay {
                     s.setTcpNoDelay(true);
                     s.setKeepAlive(true);
                     s.connect(new InetSocketAddress(host, port), 10000);
+                    s.setSoTimeout(0);
                     return s;
                 } catch (IOException directErr) {
                     try { s.close(); } catch (Exception ignore) {}

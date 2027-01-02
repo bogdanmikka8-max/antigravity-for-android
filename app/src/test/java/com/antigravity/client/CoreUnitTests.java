@@ -110,6 +110,7 @@ public class CoreUnitTests {
         int v200 = SettingsActivity.parseVersionNumber("v2.0");
         int v210 = SettingsActivity.parseVersionNumber("v2.1");
         int v221 = SettingsActivity.parseVersionNumber("v2.2.1");
+        int v230 = SettingsActivity.parseVersionNumber("v2.3");
         assertTrue(v100 < v101);
         assertTrue(v101 < v110);
         assertTrue(v110 < v130);
@@ -117,7 +118,18 @@ public class CoreUnitTests {
         assertTrue(v190 < v200);
         assertTrue(v200 < v210);
         assertTrue(v210 < v221);
+        assertTrue(v221 < v230);
         assertNotNull(AutoTunnelClient.shortBadge());
+    }
+
+    @Test
+    public void netToolsCopyStreamLowLatencyRoundTrip() throws Exception {
+        byte[] payload = "data: {\"token\":\"hello\"}\n\ndata: [DONE]\n\n"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        long copied = NetTools.copyStream(new java.io.ByteArrayInputStream(payload), out);
+        assertEquals(payload.length, copied);
+        assertArrayEquals(payload, out.toByteArray());
     }
 
     @Test

@@ -79,3 +79,33 @@ func TestSmartSpeedUpgradeAndSubURL(t *testing.T) {
 		t.Fatalf("worker /tunnel URL must not be treated as subscription")
 	}
 }
+
+func TestBuildXrayJSONWithAntiDPIFragmentAndScoring(t *testing.T) {
+	cases := []Node{
+		{Protocol: "vless", Host: "1.2.3.4", Port: 443, ID: "11111111-1111-1111-1111-111111111111",
+			Security: "reality", Network: "tcp", Flow: "xtls-rprx-vision", SNI: "www.google.com",
+			PBK: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", SID: "01020304", Name: "🇩🇪 Germany Reality"},
+		{Protocol: "vless", Host: "ws.example.com", Port: 443, ID: "11111111-1111-1111-1111-111111111111",
+			Security: "tls", Network: "ws", Path: "/ws", WSHeader: "ws.example.com", SNI: "ws.example.com"},
+		{Protocol: "vless", Host: "xhttp.example.com", Port: 443, ID: "11111111-1111-1111-1111-111111111111",
+			Security: "tls", Network: "xhttp", Path: "/xhttp", SNI: "xhttp.example.com"},
+		{Protocol: "trojan", Host: "tr.example.com", Port: 443, ID: "secretpass",
+			Security: "tls", Network: "grpc", Service: "grpcSvc", SNI: "tr.example.com"},
+		{Protocol: "vmess", Host: "vm.example.com", Port: 443, ID: "11111111-1111-1111-1111-111111111111",
+			Method: "auto", Security: "tls", Network: "httpupgrade", Path: "/up", SNI: "vm.example.com"},
+		{Protocol: "shadowsocks", Host: "ss.example.com", Port: 8388, Method: "aes-256-gcm", ID: "pass123"},
+	}
+	for _, n := range cases {
+		inst, err := buildXrayInstance(n)
+		if err != nil {
+			t.Fatalf("buildXrayInstance failed for %s/%s/%s: %v", n.Protocol, n.Security, n.Network, err)
+		}
+		_ = inst.Close()
+	}
+
+	euReality := cases[0]
+	usPlain := Node{Protocol: "vless", Host: "us.example.com", Port: 443, Security: "tls", Network: "tcp", Name: "🇺🇸 USA"}
+	if euReality.Score() <= usPlain.Score() {
+		t.Fatalf("expected EU Reality+Vision score (%d) > US plain TLS score (%d)", euReality.Score(), usPlain.Score())
+	}
+}

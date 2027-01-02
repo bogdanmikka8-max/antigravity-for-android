@@ -234,15 +234,17 @@ final class NetTools {
         out.flush();
     }
 
-    /** Streams in -> out in 16 KiB slices until EOF. Returns bytes copied. */
+    /** Streams in -> out in low-latency 4 KiB slices until EOF. Returns bytes copied. */
     static long copyStream(InputStream in, OutputStream out) throws IOException {
-        byte[] buf = new byte[16384];
+        byte[] buf = new byte[4096];
         long total = 0;
         int n;
         while ((n = in.read(buf)) >= 0) {
-            out.write(buf, 0, n);
-            out.flush(); // SSE: every event goes out as soon as it lands
-            total += n;
+            if (n > 0) {
+                out.write(buf, 0, n);
+                out.flush(); // SSE: every token chunk flushes immediately
+                total += n;
+            }
         }
         return total;
     }

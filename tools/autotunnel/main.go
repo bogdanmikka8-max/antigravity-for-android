@@ -45,6 +45,10 @@ func main() {
 		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 		_ = json.NewEncoder(w).Encode(mgr.Status())
 	})
+	mux.HandleFunc("/diag", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(mgr.Diag(r.Context()))
+	})
 	mux.HandleFunc("/nodes", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"nodes": mgr.Nodes()})

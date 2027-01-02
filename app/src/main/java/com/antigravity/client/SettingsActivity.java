@@ -378,10 +378,38 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void testGoogleConnectivity() {
-        autoTunnelStatus.setText("проверка связи с Google AI и Cloud Code…");
+        autoTunnelStatus.setText("полная проверка Google AI, Cloud Code, GitHub и IP…");
         new Thread(() -> {
+            JSONObject diag = AutoTunnelSettings.isEnabled(this) ? AutoTunnelClient.fetchDiag() : null;
+            if (diag != null) {
+                boolean gOk = diag.optBoolean("googleOk", false);
+                int gMs = diag.optInt("googleMs", 0);
+                boolean ghOk = diag.optBoolean("githubOk", false);
+                int ghMs = diag.optInt("githubMs", 0);
+                String country = diag.optString("egressCountry", diag.optString("country", ""));
+                String ip = diag.optString("egressIp", "");
+                String gErr = diag.optString("googleError", "");
+                StringBuilder sb = new StringBuilder();
+                if (!country.isEmpty()) {
+                    sb.append("Выход: ").append(country);
+                    if (!ip.isEmpty()) sb.append(" (").append(ip).append(")");
+                    sb.append("\n");
+                }
+                sb.append("Google AI + Cloud Code: ")
+                        .append(gOk ? (gMs + " мс ✓") : ("ошибка" + (gErr.isEmpty() ? "" : " (" + gErr + ")")))
+                        .append("  |  GitHub: ")
+                        .append(ghOk ? (ghMs + " мс ✓") : "ошибка");
+                final String msg = sb.toString();
+                runOnUiThread(() -> {
+                    autoTunnelStatus.setText(msg);
+                    Toast.makeText(this, gOk ? "Канал Google OK (" + gMs + " мс)" : "Проблема с Google AI",
+                            Toast.LENGTH_LONG).show();
+                });
+                return;
+            }
             String geminiRes;
             String ccRes;
+            String ghRes;
             long t0 = System.currentTimeMillis();
             try {
                 java.net.Socket s1 = ConnectRelay.dialUpstream(this, "generativelanguage.googleapis.com", 443);
@@ -400,7 +428,16 @@ public class SettingsActivity extends AppCompatActivity {
             } catch (Exception e) {
                 ccRes = "Cloud Code: ошибка";
             }
-            final String msg = geminiRes + "  |  " + ccRes;
+            long t2 = System.currentTimeMillis();
+            try {
+                java.net.Socket s3 = ConnectRelay.dialUpstream(this, "api.github.com", 443);
+                long ms3 = System.currentTimeMillis() - t2;
+                s3.close();
+                ghRes = "GitHub: " + ms3 + " мс ✓";
+            } catch (Exception e) {
+                ghRes = "GitHub: ошибка";
+            }
+            final String msg = geminiRes + "  |  " + ccRes + "\n" + ghRes;
             runOnUiThread(() -> {
                 autoTunnelStatus.setText(msg);
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show();

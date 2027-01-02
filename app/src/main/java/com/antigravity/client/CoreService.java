@@ -517,7 +517,7 @@ public class CoreService extends Service {
         // change our lightweight tools (pkg/webdesk/curl/agutil) finish in ~1-2s
         // instead of re-decompressing the 246 MB engine.gzip every time.
         String wantEngine = "2.43.1-patchelf2";
-        String want = "2.43.1-v2.2.1";
+        String want = "2.43.1-v2.3";
 
         String curInstalled = readString(marker);
         boolean hasCore = coreFile.isFile() && coreFile.length() > 100_000_000L;
@@ -1319,6 +1319,34 @@ public class CoreService extends Service {
         try {
             File sp = new File(getApplicationInfo().dataDir, "shared_prefs/account_profiles.xml");
             if (sp.isFile()) sp.delete();
+            // Auto-trim oversized logs (> 1 MB -> keep last 256 KB) on startup.
+            for (String logName : new String[]{"engine.log", "autotunnel.log", "supervisor.log"}) {
+                trimLogFile(new File(getCacheDir(), logName), 1_000_000L, 256_000);
+            }
+            // Remove stale cached update APKs older than 10 minutes.
+            File updDir = new File(getCacheDir(), "update");
+            File[] updFiles = updDir.isDirectory() ? updDir.listFiles() : null;
+            if (updFiles != null) {
+                long cutoff = System.currentTimeMillis() - 10L * 60L * 1000L;
+                for (File f : updFiles) {
+                    if (f.isFile() && f.lastModified() < cutoff) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
+            }
+        } catch (Exception ignore) {}
+    }
+
+    private static void trimLogFile(File logFile, long maxBytes, int keepBytes) {
+        if (logFile == null || !logFile.isFile() || logFile.length() <= maxBytes) return;
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(logFile, "rw")) {
+            int keep = (int) Math.min(keepBytes, raf.length());
+            byte[] tail = new byte[keep];
+            raf.seek(raf.length() - keep);
+            raf.readFully(tail);
+            raf.setLength(0);
+            raf.write(tail);
         } catch (Exception ignore) {}
     }
 

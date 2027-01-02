@@ -180,6 +180,7 @@ final class UnlockProxy {
         while (running) {
             try {
                 SSLSocket s = (SSLSocket) server.accept();
+                s.setTcpNoDelay(true);
                 s.setSoTimeout(120000);
                 pool.execute(() -> handleSocket(s));
             } catch (Exception e) {
@@ -531,6 +532,7 @@ final class UnlockProxy {
                         (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
                 javax.net.ssl.SSLSocket tls =
                         (javax.net.ssl.SSLSocket) f.createSocket(raw, UPSTREAM_HOST, 443, true);
+                tls.setTcpNoDelay(true);
                 javax.net.ssl.SSLParameters params = tls.getSSLParameters();
                 params.setEndpointIdentificationAlgorithm("HTTPS");
                 tls.setSSLParameters(params);
