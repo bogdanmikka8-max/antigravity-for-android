@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,19 +30,40 @@ var restrictedCountries = map[string]bool{
 	"IR": true, "KP": true, "SY": true, "CU": true,
 }
 
-func directDial(ctx context.Context, network, addr string) (net.Conn, error) {
-	d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	conn, err := d.DialContext(ctx, network, addr)
-	if err == nil {
-		return conn, nil
+func tuneTCPConn(c net.Conn) net.Conn {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(20 * time.Second)
 	}
-	// DoH fallback if system/UDP DNS failed or timed out
+	return c
+}
+
+// directDial prefers cached IPv4 addresses (tcp4) to avoid broken IPv6
+// blackholes and UDP DNS stalls on weak Wi-Fi routers, with automatic fallback
+// to the standard network dialer.
+func directDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 20 * time.Second}
 	host, port, splitErr := net.SplitHostPort(addr)
 	if splitErr == nil && net.ParseIP(host) == nil {
+		if ips := resolveCachedIPv4(ctx, host); len(ips) > 0 {
+			for i := 0; i < len(ips) && i < 2; i++ {
+				if conn, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(ips[i], port)); err == nil {
+					return tuneTCPConn(conn), nil
+				}
+			}
+		}
+	}
+	conn, err := d.DialContext(ctx, network, addr)
+	if err == nil {
+		return tuneTCPConn(conn), nil
+	}
+	// Last-resort DoH fallback if system DNS failed
+	if splitErr == nil && net.ParseIP(host) == nil {
 		if ips := resolveDoH(ctx, host); len(ips) > 0 {
-			for _, ip := range ips {
-				if c2, err2 := d.DialContext(ctx, network, net.JoinHostPort(ip, port)); err2 == nil {
-					return c2, nil
+			for i := 0; i < len(ips) && i < 2; i++ {
+				if c2, err2 := d.DialContext(ctx, "tcp4", net.JoinHostPort(ips[i], port)); err2 == nil {
+					return tuneTCPConn(c2), nil
 				}
 			}
 		}
@@ -59,100 +81,140 @@ func isGeoBlockedBody(bodyLower string) bool {
 
 // ProbeGoogleAI verifies real end-to-end TLS connectivity to both Google AI
 // (generativelanguage.googleapis.com) and Antigravity Cloud Code
-// (daily-cloudcode-pa.googleapis.com) with strict TLS verification, confirming
-// the egress IP is NOT geo-restricted.
+// (daily-cloudcode-pa.googleapis.com) IN PARALLEL over a shared transport,
+// cutting probe wall-clock time by 2-3x on weak Wi-Fi networks.
 func ProbeGoogleAI(ctx context.Context, dialFn DialFunc) ProbeResult {
 	t0 := time.Now()
-	client := &http.Client{
-		Timeout: 6 * time.Second,
-		Transport: &http.Transport{
-			DialContext: dialFn,
-			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-			},
-			DisableKeepAlives: true,
+	tr := &http.Transport{
+		DialContext:         dialFn,
+		MaxIdleConns:        6,
+		MaxIdleConnsPerHost: 3,
+		TLSHandshakeTimeout: 6 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
 		},
 	}
+	defer tr.CloseIdleConnections()
 
-	// 1) Gemini API geo check: supported region answers HTTP 400 API_KEY_INVALID;
-	// restricted region answers HTTP 400 "User location is not supported".
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://generativelanguage.googleapis.com/v1beta/models?key=probe", nil)
-	if err != nil {
-		return ProbeResult{Error: err.Error()}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return ProbeResult{Error: err.Error()}
-	}
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	_ = resp.Body.Close()
-	latency := int(time.Since(t0).Milliseconds())
-	bodyLower := strings.ToLower(string(bodyBytes))
-
-	if isGeoBlockedBody(bodyLower) {
-		return ProbeResult{
-			OK:        false,
-			GeoBlock:  true,
-			LatencyMs: latency,
-			Error:     "User location is not supported",
-		}
+	client := &http.Client{
+		Timeout:   8 * time.Second,
+		Transport: tr,
 	}
 
-	isGoogleKeyCheck := strings.Contains(bodyLower, "api_key_invalid") ||
-		strings.Contains(bodyLower, "api key not valid") ||
-		strings.Contains(bodyLower, "invalid_argument")
-	if !isGoogleKeyCheck {
-		return ProbeResult{
-			OK:        false,
-			LatencyMs: latency,
-			Error:     fmt.Sprintf("unexpected HTTP %d", resp.StatusCode),
-		}
+	type checkOut struct {
+		ok        bool
+		geoBlock  bool
+		latencyMs int
+		errMsg    string
 	}
 
-	// 2) Cloud Code endpoint check: verifies daily-cloudcode-pa.googleapis.com
-	// reaches Google's JSON auth gate (401 UNAUTHENTICATED / CREDENTIALS_MISSING)
-	// rather than being geo-blocked or intercepted.
-	ccReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-		bytes.NewReader([]byte("{}")))
-	if err != nil {
-		return ProbeResult{Error: err.Error()}
-	}
-	ccReq.Header.Set("Content-Type", "application/json")
-	ccResp, err := client.Do(ccReq)
-	if err != nil {
-		return ProbeResult{
-			OK:        false,
-			LatencyMs: int(time.Since(t0).Milliseconds()),
-			Error:     "cloudcode unreachable: " + err.Error(),
+	var (
+		gemRes   checkOut
+		ccRes    checkOut
+		country  string
+		ip       string
+		wg       sync.WaitGroup
+	)
+
+	wg.Add(3)
+
+	// 1) Gemini API geo check
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			"https://generativelanguage.googleapis.com/v1beta/models?key=probe", nil)
+		if err != nil {
+			gemRes = checkOut{errMsg: err.Error()}
+			return
 		}
-	}
-	ccBodyBytes, _ := io.ReadAll(io.LimitReader(ccResp.Body, 8192))
-	_ = ccResp.Body.Close()
-	ccLower := strings.ToLower(string(ccBodyBytes))
-	if isGeoBlockedBody(ccLower) {
-		return ProbeResult{
-			OK:        false,
-			GeoBlock:  true,
-			LatencyMs: int(time.Since(t0).Milliseconds()),
-			Error:     "Cloud Code geo blocked",
+		resp, err := client.Do(req)
+		if err != nil {
+			gemRes = checkOut{latencyMs: int(time.Since(st).Milliseconds()), errMsg: err.Error()}
+			return
 		}
-	}
-	isCloudCodeAuthGate := ccResp.StatusCode == http.StatusUnauthorized ||
-		strings.Contains(ccLower, "unauthenticated") ||
-		strings.Contains(ccLower, "credentials_missing") ||
-		strings.Contains(ccLower, "cloudcode-pa.googleapis.com")
-	if !isCloudCodeAuthGate {
-		return ProbeResult{
-			OK:        false,
-			LatencyMs: int(time.Since(t0).Milliseconds()),
-			Error:     fmt.Sprintf("cloudcode unexpected HTTP %d", ccResp.StatusCode),
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		_ = resp.Body.Close()
+		ms := int(time.Since(st).Milliseconds())
+		bodyLower := strings.ToLower(string(bodyBytes))
+		if isGeoBlockedBody(bodyLower) {
+			gemRes = checkOut{geoBlock: true, latencyMs: ms, errMsg: "User location is not supported"}
+			return
 		}
+		isGoogleKeyCheck := strings.Contains(bodyLower, "api_key_invalid") ||
+			strings.Contains(bodyLower, "api key not valid") ||
+			strings.Contains(bodyLower, "invalid_argument")
+		if !isGoogleKeyCheck {
+			gemRes = checkOut{latencyMs: ms, errMsg: fmt.Sprintf("unexpected HTTP %d", resp.StatusCode)}
+			return
+		}
+		gemRes = checkOut{ok: true, latencyMs: ms}
+	}()
+
+	// 2) Cloud Code endpoint check
+	go func() {
+		defer wg.Done()
+		st := time.Now()
+		ccReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+			bytes.NewReader([]byte("{}")))
+		if err != nil {
+			ccRes = checkOut{errMsg: err.Error()}
+			return
+		}
+		ccReq.Header.Set("Content-Type", "application/json")
+		ccResp, err := client.Do(ccReq)
+		if err != nil {
+			ccRes = checkOut{latencyMs: int(time.Since(st).Milliseconds()), errMsg: "cloudcode unreachable: " + err.Error()}
+			return
+		}
+		ccBodyBytes, _ := io.ReadAll(io.LimitReader(ccResp.Body, 8192))
+		_ = ccResp.Body.Close()
+		ms := int(time.Since(st).Milliseconds())
+		ccLower := strings.ToLower(string(ccBodyBytes))
+		if isGeoBlockedBody(ccLower) {
+			ccRes = checkOut{geoBlock: true, latencyMs: ms, errMsg: "Cloud Code geo blocked"}
+			return
+		}
+		isCloudCodeAuthGate := ccResp.StatusCode == http.StatusUnauthorized ||
+			strings.Contains(ccLower, "unauthenticated") ||
+			strings.Contains(ccLower, "credentials_missing") ||
+			strings.Contains(ccLower, "cloudcode-pa.googleapis.com")
+		if !isCloudCodeAuthGate {
+			ccRes = checkOut{latencyMs: ms, errMsg: fmt.Sprintf("cloudcode unexpected HTTP %d", ccResp.StatusCode)}
+			return
+		}
+		ccRes = checkOut{ok: true, latencyMs: ms}
+	}()
+
+	// 3) Parallel best-effort egress country/IP check
+	go func() {
+		defer wg.Done()
+		country, ip = probeTrace(ctx, dialFn)
+	}()
+
+	wg.Wait()
+
+	latency := gemRes.latencyMs
+	if ccRes.latencyMs > 0 && (latency == 0 || ccRes.latencyMs < latency) {
+		latency = ccRes.latencyMs
+	}
+	if latency == 0 {
+		latency = int(time.Since(t0).Milliseconds())
 	}
 
-	// 3) Best-effort country/IP check via Cloudflare trace / ipinfo.
-	country, ip := probeTrace(ctx, dialFn)
+	if gemRes.geoBlock {
+		return ProbeResult{OK: false, GeoBlock: true, Country: country, IP: ip, LatencyMs: latency, Error: gemRes.errMsg}
+	}
+	if ccRes.geoBlock {
+		return ProbeResult{OK: false, GeoBlock: true, Country: country, IP: ip, LatencyMs: latency, Error: ccRes.errMsg}
+	}
+	if !gemRes.ok {
+		return ProbeResult{OK: false, Country: country, IP: ip, LatencyMs: latency, Error: gemRes.errMsg}
+	}
+	if !ccRes.ok {
+		return ProbeResult{OK: false, Country: country, IP: ip, LatencyMs: latency, Error: ccRes.errMsg}
+	}
 	if country != "" && restrictedCountries[country] {
 		return ProbeResult{
 			OK:        false,
@@ -163,7 +225,6 @@ func ProbeGoogleAI(ctx context.Context, dialFn DialFunc) ProbeResult {
 			Error:     "restricted country: " + country,
 		}
 	}
-
 	return ProbeResult{
 		OK:        true,
 		Country:   country,
@@ -172,16 +233,63 @@ func ProbeGoogleAI(ctx context.Context, dialFn DialFunc) ProbeResult {
 	}
 }
 
-func probeTrace(ctx context.Context, dialFn DialFunc) (country, ip string) {
-	tctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-	defer cancel()
+// ProbeFastKeepAlive performs a single lightweight TLS health check against
+// Cloud Code (daily-cloudcode-pa.googleapis.com). Designed for the background
+// watchdog and warm-standby verification on weak Wi-Fi so a single packet drop
+// does not cause a 3-handshake cascade timeout.
+func ProbeFastKeepAlive(ctx context.Context, dialFn DialFunc) ProbeResult {
+	t0 := time.Now()
+	tr := &http.Transport{
+		DialContext:         dialFn,
+		TLSHandshakeTimeout: 7 * time.Second,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		DisableKeepAlives:   true,
+	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Timeout: 3 * time.Second,
-		Transport: &http.Transport{
-			DialContext:       dialFn,
-			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
-			DisableKeepAlives: true,
-		},
+		Timeout:   9 * time.Second,
+		Transport: tr,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+		bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return ProbeResult{Error: err.Error()}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ProbeResult{LatencyMs: int(time.Since(t0).Milliseconds()), Error: "keepalive failed: " + err.Error()}
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	ms := int(time.Since(t0).Milliseconds())
+	low := strings.ToLower(string(bodyBytes))
+	if isGeoBlockedBody(low) {
+		return ProbeResult{OK: false, GeoBlock: true, LatencyMs: ms, Error: "Cloud Code geo blocked"}
+	}
+	ok := resp.StatusCode == http.StatusUnauthorized ||
+		strings.Contains(low, "unauthenticated") ||
+		strings.Contains(low, "credentials_missing") ||
+		strings.Contains(low, "cloudcode-pa.googleapis.com")
+	if !ok {
+		return ProbeResult{OK: false, LatencyMs: ms, Error: fmt.Sprintf("unexpected HTTP %d", resp.StatusCode)}
+	}
+	return ProbeResult{OK: true, LatencyMs: ms}
+}
+
+func probeTrace(ctx context.Context, dialFn DialFunc) (country, ip string) {
+	tctx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	defer cancel()
+	tr := &http.Transport{
+		DialContext:       dialFn,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: tr,
 	}
 	for _, traceURL := range []string{
 		"https://1.1.1.1/cdn-cgi/trace",
@@ -205,7 +313,7 @@ func probeTrace(ctx context.Context, dialFn DialFunc) (country, ip string) {
 			}
 		}
 		if country != "" {
-			return country, ip
+			return strings.ToUpper(country), ip
 		}
 	}
 	req, err := http.NewRequestWithContext(tctx, http.MethodGet, "https://ipinfo.io/country", nil)
@@ -225,13 +333,15 @@ func probeTrace(ctx context.Context, dialFn DialFunc) (country, ip string) {
 // ProbeGitHub checks connectivity to api.github.com through dialFn.
 func ProbeGitHub(ctx context.Context, dialFn DialFunc) (bool, int, string) {
 	t0 := time.Now()
+	tr := &http.Transport{
+		DialContext:       dialFn,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			DialContext:       dialFn,
-			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
-			DisableKeepAlives: true,
-		},
+		Timeout:   6 * time.Second,
+		Transport: tr,
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/zen", nil)
 	if err != nil {

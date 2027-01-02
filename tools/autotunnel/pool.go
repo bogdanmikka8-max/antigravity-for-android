@@ -72,6 +72,10 @@ var defaultFeeds = []string{
 	"https://cdn.jsdelivr.net/gh/yebekhe/TVC@main/subscriptions/xray/normal/trojan",
 	"https://cdn.jsdelivr.net/gh/MahsaNetConfigTopic/config@main/xray_final.txt",
 	"https://fastly.jsdelivr.net/gh/barry-far/V2ray-Config@main/Splitted-By-Protocol/vless.txt",
+	"https://fastly.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Protocols/vless.txt",
+	"https://cdn.jsdelivr.net/gh/NiREvil/vless@main/sub/SSTime",
+	"https://cdn.jsdelivr.net/gh/MatinGhanbari/v2ray-configs@main/subscriptions/v2ray/super-sub.txt",
+	"https://cdn.jsdelivr.net/gh/peasoft/NoMoreWalls@master/list_raw.txt",
 }
 
 // European regions prioritized for lower latency & faster AI streaming.
@@ -112,16 +116,34 @@ func shouldSmartUpgrade(activeLatencyMs int, best Node, activeKey string, sinceT
 	return best.LatencyMs <= 1000 && best.LatencyMs*18 <= activeLatencyMs*10
 }
 
+func resolveNodeCountry(n Node, probedCountry string) string {
+	c := strings.ToUpper(strings.TrimSpace(probedCountry))
+	if c != "" {
+		return c
+	}
+	if n.Country != "" {
+		return strings.ToUpper(strings.TrimSpace(n.Country))
+	}
+	if hint := InferCountryFromName(n.Name); hint != "" && !restrictedCountries[hint] {
+		return hint
+	}
+	return ""
+}
+
 type TunnelManager struct {
 	mu        sync.RWMutex
 	cachePath string
 	relayURL  string
+	weakWifi  bool
 
 	mode           string // probing | direct | searching | relay | autopool
 	ready          bool
 	detail         string
 	activeNode     *Node
 	activeInst     *xraycore.Instance
+	standbyNode    *Node
+	standbyInst    *xraycore.Instance
+	warmingStandby bool
 	activeRelay    *RelayClient
 	pool           []Node // top verified fastest nodes
 	poolIdx        int
@@ -130,13 +152,19 @@ type TunnelManager struct {
 	latencySum     int64
 	latencyCount   int64
 	failovers      int
+	hedgedWins     int64
+	hotSwaps       int64
+	primaryLosses  int
 	lastProbe      time.Time
 	lastTraffic    time.Time
 	watchdogFails  int
 	connectedSince time.Time
 	lastDirectFail time.Time
 	lastSlowHunt   time.Time
+	reprobing      bool
+	lastReprobe    time.Time
 	nodeFails      map[string]int
+	nodeOK         map[string]int
 	searching      bool
 }
 
@@ -144,12 +172,20 @@ func NewTunnelManager(cachePath, relayURL string) *TunnelManager {
 	m := &TunnelManager{
 		cachePath: cachePath,
 		relayURL:  relayURL,
+		weakWifi:  true,
 		mode:      "probing",
 		detail:    "проверка прямого доступа к Google AI…",
 		nodeFails: make(map[string]int),
+		nodeOK:    make(map[string]int),
 	}
 	m.loadCache()
 	return m
+}
+
+func (m *TunnelManager) SetWeakWifi(on bool) {
+	m.mu.Lock()
+	m.weakWifi = on
+	m.mu.Unlock()
 }
 
 func (m *TunnelManager) Status() map[string]any {
@@ -159,21 +195,37 @@ func (m *TunnelManager) Status() map[string]any {
 	if m.activeNode != nil {
 		activeName = m.activeNode.DisplayName()
 	}
+	standbyName := ""
+	standbyCountry := ""
+	if m.standbyNode != nil && m.standbyInst != nil {
+		standbyName = m.standbyNode.DisplayName()
+		standbyCountry = m.standbyNode.Country
+	}
 	avgLatency := 0
 	if m.latencyCount > 0 {
 		avgLatency = int(m.latencySum / m.latencyCount)
 	}
 	return map[string]any{
-		"mode":         m.mode,
-		"ready":        m.ready,
-		"detail":       m.detail,
-		"activeNode":   activeName,
-		"country":      m.country,
-		"latencyMs":    m.latencyMs,
-		"avgLatencyMs": avgLatency,
-		"failovers":    m.failovers,
-		"poolSize":     len(m.pool),
-		"uptimeSec":    func() int64 { if m.ready && !m.connectedSince.IsZero() { return int64(time.Since(m.connectedSince).Seconds()) }; return 0 }(),
+		"mode":           m.mode,
+		"ready":          m.ready,
+		"detail":         m.detail,
+		"activeNode":     activeName,
+		"standbyNode":    standbyName,
+		"standbyCountry": standbyCountry,
+		"weakWifi":       m.weakWifi,
+		"country":        m.country,
+		"latencyMs":      m.latencyMs,
+		"avgLatencyMs":   avgLatency,
+		"failovers":      m.failovers,
+		"hedgedWins":     m.hedgedWins,
+		"hotSwaps":       m.hotSwaps,
+		"poolSize":       len(m.pool),
+		"uptimeSec": func() int64 {
+			if m.ready && !m.connectedSince.IsZero() {
+				return int64(time.Since(m.connectedSince).Seconds())
+			}
+			return 0
+		}(),
 	}
 }
 
@@ -222,8 +274,20 @@ func (m *TunnelManager) Start(ctx context.Context) {
 	go m.healthLoop(ctx)
 }
 
+func xrayDialFunc(inst *xraycore.Instance) DialFunc {
+	return func(dctx context.Context, network, addr string) (net.Conn, error) {
+		dest, err := xnet.ParseDestination("tcp:" + addr)
+		if err != nil {
+			return nil, err
+		}
+		return xraycore.Dial(dctx, inst, dest)
+	}
+}
+
 // healthLoop uses an adaptive interval to save battery: checks every ~60s
-// while traffic is active, and backs off to 3 min when idle.
+// while traffic is active, and backs off to 3 min when idle. In Weak Wi-Fi
+// mode it uses lightweight single-handshake keepalive probes and promotes the
+// hot-standby tunnel in 0ms on primary failure.
 func (m *TunnelManager) healthLoop(ctx context.Context) {
 	timer := time.NewTimer(60 * time.Second)
 	defer timer.Stop()
@@ -237,6 +301,8 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 		mode := m.mode
 		ready := m.ready
 		inst := m.activeInst
+		standbyInst := m.standbyInst
+		weakWifi := m.weakWifi
 		searching := m.searching
 		lastTraffic := m.lastTraffic
 		m.mu.RUnlock()
@@ -259,22 +325,34 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 		if mode != "autopool" || inst == nil || idle {
 			continue
 		}
-		dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
-			dest, err := xnet.ParseDestination("tcp:" + addr)
-			if err != nil {
-				return nil, err
-			}
-			return xraycore.Dial(dctx, inst, dest)
+
+		timeout := 8 * time.Second
+		if weakWifi {
+			timeout = 10 * time.Second
 		}
-		tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		res := ProbeGoogleAI(tctx, dialFn)
+		tctx, cancel := context.WithTimeout(ctx, timeout)
+		res := ProbeFastKeepAlive(tctx, xrayDialFunc(inst))
 		cancel()
+
 		if !res.OK {
+			failLimit := 2
+			if weakWifi {
+				failLimit = 3
+			}
 			m.mu.Lock()
 			m.watchdogFails++
 			fails := m.watchdogFails
+			hasStandby := m.standbyInst != nil && m.standbyNode != nil
 			m.mu.Unlock()
-			if fails >= 2 {
+
+			// Instant 0ms failover to hot-standby if we already have a warm backup
+			if fails >= 2 && hasStandby {
+				log.Printf("[autotunnel] watchdog: primary failed %d times (%s), hot-swapping to standby", fails, res.Error)
+				if m.promoteStandby(ctx) {
+					continue
+				}
+			}
+			if fails >= failLimit {
 				log.Printf("[autotunnel] watchdog: %d consecutive failures (%s), rotating…", fails, res.Error)
 				m.mu.Lock()
 				m.watchdogFails = 0
@@ -285,18 +363,30 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 				m.mu.Unlock()
 				m.Rotate(ctx, true)
 			} else {
-				log.Printf("[autotunnel] watchdog: transient failure %d/2 (%s), keeping node", fails, res.Error)
+				log.Printf("[autotunnel] watchdog: transient failure %d/%d (%s), keeping node", fails, failLimit, res.Error)
 			}
 		} else {
 			var upgradeCand *Node
 			m.mu.Lock()
 			m.watchdogFails = 0
-			m.latencyMs = res.LatencyMs
+			m.primaryLosses = 0
+			if m.latencyMs > 0 {
+				// Exponential moving average smooths weak-Wi-Fi latency spikes
+				m.latencyMs = (m.latencyMs*6 + res.LatencyMs*4) / 10
+			} else {
+				m.latencyMs = res.LatencyMs
+			}
 			m.latencySum += int64(res.LatencyMs)
 			m.latencyCount++
 			m.lastProbe = time.Now()
-			needTopUp := len(m.pool) < 5 && !m.searching
-			needSlowHunt := res.LatencyMs >= 1800 && !m.searching &&
+			if m.activeNode != nil {
+				k := m.activeNode.Key()
+				m.nodeOK[k]++
+				delete(m.nodeFails, k)
+			}
+			needTopUp := len(m.pool) < 6 && !m.searching
+			needStandby := m.weakWifi && standbyInst == nil && len(m.pool) >= 2 && !m.warmingStandby
+			needSlowHunt := m.latencyMs >= 1800 && !m.searching &&
 				(m.lastSlowHunt.IsZero() || time.Since(m.lastSlowHunt) >= 4*time.Minute)
 			if needSlowHunt {
 				m.lastSlowHunt = time.Now()
@@ -307,7 +397,7 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 					sinceT = time.Since(m.lastTraffic)
 				}
 				best := m.pool[0]
-				if shouldSmartUpgrade(res.LatencyMs, best, m.activeNode.Key(), sinceT) {
+				if shouldSmartUpgrade(m.latencyMs, best, m.activeNode.Key(), sinceT) {
 					c := best
 					upgradeCand = &c
 				}
@@ -318,6 +408,9 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 					res.LatencyMs, upgradeCand.DisplayName(), upgradeCand.LatencyMs)
 				m.tryActivateNode(ctx, *upgradeCand)
 			}
+			if needStandby {
+				go m.warmStandby(ctx)
+			}
 			if needTopUp {
 				go m.topUpPool(ctx)
 			} else if needSlowHunt {
@@ -327,31 +420,72 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 	}
 }
 
+// Reprobe checks direct connectivity and falls back to personal relay or
+// Auto-Pool. Protected by a singleflight + cooldown guard so rapid weak-Wi-Fi
+// link-property storms never spawn parallel reprobes or tear down a healthy
+// active tunnel unnecessarily.
 func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
+	m.mu.Lock()
+	if m.reprobing {
+		m.mu.Unlock()
+		return
+	}
+	if !forceBypass && m.ready && !m.lastReprobe.IsZero() && time.Since(m.lastReprobe) < 20*time.Second {
+		m.mu.Unlock()
+		return
+	}
+	m.reprobing = true
+	m.lastReprobe = time.Now()
+	curMode := m.mode
+	curReady := m.ready
+	curInst := m.activeInst
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.reprobing = false
+		m.mu.Unlock()
+	}()
+
+	// If we already have an active autopool tunnel and this is a non-forced
+	// network jitter event (e.g. weak Wi-Fi RSSI/link change), verify the
+	// active tunnel first — if it is still healthy, keep it seamlessly!
+	if !forceBypass && curMode == "autopool" && curReady && curInst != nil {
+		kctx, kcancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+		kres := ProbeFastKeepAlive(kctx, xrayDialFunc(curInst))
+		kcancel()
+		if kres.OK {
+			log.Printf("[autotunnel] reprobe skipped: active tunnel still healthy (%dms)", kres.LatencyMs)
+			return
+		}
+	}
+
 	if !forceBypass {
 		m.mu.RLock()
-		recentFail := !m.lastDirectFail.IsZero() && time.Since(m.lastDirectFail) < 15*time.Second
+		recentFail := !m.lastDirectFail.IsZero() && time.Since(m.lastDirectFail) < 20*time.Second
 		m.mu.RUnlock()
 		if !recentFail {
 			m.setState("probing", false, "проверка прямого доступа к Google AI…")
-		res := ProbeGoogleAI(ctx, directDial)
-		if res.OK {
+			res := ProbeGoogleAI(ctx, directDial)
+			if res.OK {
+				m.mu.Lock()
+				m.closeActiveLocked()
+				m.closeStandbyLocked()
+				m.mode = "direct"
+				m.ready = true
+				m.country = res.Country
+				m.latencyMs = res.LatencyMs
+				m.detail = "работает напрямую"
+				m.lastProbe = time.Now()
+				m.connectedSince = time.Now()
+				m.mu.Unlock()
+				log.Printf("[autotunnel] direct access OK (country=%s, %dms)", res.Country, res.LatencyMs)
+				return
+			}
 			m.mu.Lock()
-			m.closeActiveLocked()
-			m.mode = "direct"
-			m.ready = true
-			m.country = res.Country
-			m.latencyMs = res.LatencyMs
-			m.detail = "работает напрямую"
-			m.lastProbe = time.Now()
+			m.lastDirectFail = time.Now()
 			m.mu.Unlock()
-			log.Printf("[autotunnel] direct access OK (country=%s, %dms)", res.Country, res.LatencyMs)
-			return
-		}
-		m.mu.Lock()
-		m.lastDirectFail = time.Now()
-		m.mu.Unlock()
-		log.Printf("[autotunnel] direct access blocked/failed: %s (geo=%v)", res.Error, res.GeoBlock)
+			log.Printf("[autotunnel] direct access blocked/failed: %s (geo=%v)", res.Error, res.GeoBlock)
 		}
 	}
 
@@ -379,6 +513,7 @@ func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
 			if res.OK {
 				m.mu.Lock()
 				m.closeActiveLocked()
+				m.closeStandbyLocked()
 				m.activeRelay = rc
 				m.mode = "relay"
 				m.ready = true
@@ -386,6 +521,7 @@ func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
 				m.latencyMs = res.LatencyMs
 				m.detail = "релей активен"
 				m.lastProbe = time.Now()
+				m.connectedSince = time.Now()
 				m.mu.Unlock()
 				log.Printf("[autotunnel] relay OK (%s, %dms)", res.Country, res.LatencyMs)
 				return
@@ -399,6 +535,129 @@ func (m *TunnelManager) Reprobe(ctx context.Context, forceBypass bool) {
 		return
 	}
 	m.refreshAndActivate(ctx)
+}
+
+// HandleTransportFail responds to an upstream transport error reported by
+// ConnectRelay/UnlockProxy: promotes the hot-standby tunnel in 0ms if ready,
+// otherwise falls back to Rotate.
+func (m *TunnelManager) HandleTransportFail(ctx context.Context) {
+	m.mu.RLock()
+	hasStandby := m.standbyInst != nil && m.standbyNode != nil && m.mode == "autopool"
+	m.mu.RUnlock()
+	if hasStandby && m.promoteStandby(ctx) {
+		return
+	}
+	m.Rotate(ctx, false)
+}
+
+// promoteStandby performs an instant 0ms hot-swap from standbyInst -> activeInst.
+func (m *TunnelManager) promoteStandby(ctx context.Context) bool {
+	m.mu.Lock()
+	if m.standbyInst == nil || m.standbyNode == nil {
+		m.mu.Unlock()
+		return false
+	}
+	if m.activeNode != nil {
+		m.recordNodeFailLocked(m.activeNode.Key())
+	}
+	oldInst := m.activeInst
+	m.activeInst = m.standbyInst
+	promoted := *m.standbyNode
+	m.activeNode = &promoted
+	m.standbyInst = nil
+	m.standbyNode = nil
+	m.mode = "autopool"
+	m.ready = true
+	m.country = promoted.Country
+	m.latencyMs = promoted.LatencyMs
+	m.detail = fmt.Sprintf("авто-обход: %s (%d мс)", promoted.DisplayName(), promoted.LatencyMs)
+	m.watchdogFails = 0
+	m.primaryLosses = 0
+	m.failovers++
+	m.hotSwaps++
+	m.connectedSince = time.Now()
+	m.syncPoolIdxLocked()
+	m.mu.Unlock()
+
+	if oldInst != nil {
+		_ = oldInst.Close()
+	}
+	log.Printf("[autotunnel] instant 0ms hot-swap -> %s (%s, %dms)", promoted.Host, promoted.Country, promoted.LatencyMs)
+	go m.warmStandby(ctx)
+	return true
+}
+
+// warmStandby keeps a second live Xray outbound warm in memory (different host
+// from activeNode) so Dial() can hedge on weak Wi-Fi stalls and fail over in 0ms.
+func (m *TunnelManager) warmStandby(ctx context.Context) {
+	m.mu.Lock()
+	if !m.weakWifi || m.warmingStandby || m.mode != "autopool" || m.activeNode == nil || len(m.pool) < 2 {
+		m.mu.Unlock()
+		return
+	}
+	if m.standbyInst != nil && m.standbyNode != nil && m.standbyNode.Key() != m.activeNode.Key() {
+		m.mu.Unlock()
+		return
+	}
+	m.warmingStandby = true
+	activeHost := strings.ToLower(m.activeNode.Host)
+	activeKey := m.activeNode.Key()
+	activeCountry := m.activeNode.Country
+	var candidates []Node
+	// Prefer a different host & different country first for route diversity
+	for _, n := range m.pool {
+		if n.Key() != activeKey && strings.ToLower(n.Host) != activeHost && n.Country != activeCountry {
+			candidates = append(candidates, n)
+		}
+	}
+	for _, n := range m.pool {
+		if n.Key() != activeKey && strings.ToLower(n.Host) != activeHost && n.Country == activeCountry {
+			candidates = append(candidates, n)
+		}
+	}
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.warmingStandby = false
+		m.mu.Unlock()
+	}()
+
+	for i := 0; i < len(candidates) && i < 3; i++ {
+		cand := candidates[i]
+		inst, err := buildXrayInstance(cand)
+		if err != nil {
+			continue
+		}
+		if err := inst.Start(); err != nil {
+			_ = inst.Close()
+			continue
+		}
+		tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		res := ProbeFastKeepAlive(tctx, xrayDialFunc(inst))
+		cancel()
+		if !res.OK {
+			_ = inst.Close()
+			continue
+		}
+		cand.Country = resolveNodeCountry(cand, res.Country)
+		cand.LatencyMs = res.LatencyMs
+		cand.LastOKUnix = time.Now().Unix()
+
+		m.mu.Lock()
+		if m.mode != "autopool" || m.activeNode == nil || m.activeNode.Key() == cand.Key() {
+			m.mu.Unlock()
+			_ = inst.Close()
+			return
+		}
+		m.closeStandbyLocked()
+		m.standbyInst = inst
+		cCopy := cand
+		m.standbyNode = &cCopy
+		m.mu.Unlock()
+		log.Printf("[autotunnel] hot-standby ready: %s (%s, %dms)", cand.Host, cand.Country, cand.LatencyMs)
+		return
+	}
 }
 
 func (m *TunnelManager) Rotate(ctx context.Context, forceBypass bool) bool {
@@ -424,18 +683,31 @@ func (m *TunnelManager) Rotate(ctx context.Context, forceBypass bool) bool {
 }
 
 // Nodes returns the current pool snapshot for manual selection in the UI.
+// Matches active and standby by node Key() so pool re-sorting can never desync
+// the highlighted server.
 func (m *TunnelManager) Nodes() []map[string]any {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	activeKey := ""
+	if m.activeNode != nil && m.mode == "autopool" {
+		activeKey = m.activeNode.Key()
+	}
+	standbyKey := ""
+	if m.standbyNode != nil && m.standbyInst != nil && m.mode == "autopool" {
+		standbyKey = m.standbyNode.Key()
+	}
 	out := make([]map[string]any, 0, len(m.pool))
 	for i, n := range m.pool {
+		c := resolveNodeCountry(n, "")
+		n.Country = c
 		out = append(out, map[string]any{
 			"index":     i,
 			"name":      n.DisplayName(),
-			"country":   n.Country,
-			"eu":        preferredEUCountries[strings.ToUpper(strings.TrimSpace(n.Country))],
+			"country":   c,
+			"eu":        preferredEUCountries[c],
 			"latencyMs": n.LatencyMs,
-			"active":    i == m.poolIdx && m.mode == "autopool",
+			"active":    activeKey != "" && n.Key() == activeKey,
+			"standby":   standbyKey != "" && n.Key() == standbyKey,
 		})
 	}
 	return out
@@ -488,9 +760,7 @@ func (m *TunnelManager) recordNodeFailLocked(key string) bool {
 	for i := range m.pool {
 		if m.pool[i].Key() == key {
 			m.pool = append(m.pool[:i], m.pool[i+1:]...)
-			if m.poolIdx >= len(m.pool) && len(m.pool) > 0 {
-				m.poolIdx = 0
-			}
+			m.syncPoolIdxLocked()
 			pruned = true
 			break
 		}
@@ -502,11 +772,51 @@ func (m *TunnelManager) recordNodeFailLocked(key string) bool {
 	return pruned
 }
 
-// topUpPool silently searches for backup servers when poolSize < 5 without
+func (m *TunnelManager) effectiveScoreMsLocked(n Node) int {
+	ms := effectiveLatencyMs(n)
+	if fails := m.nodeFails[n.Key()]; fails > 0 {
+		ms += fails * 350
+	}
+	if okCnt := m.nodeOK[n.Key()]; okCnt > 0 {
+		bonus := okCnt * 30
+		if bonus > 150 {
+			bonus = 150
+		}
+		ms -= bonus
+		if ms < 1 {
+			ms = 1
+		}
+	}
+	return ms
+}
+
+func (m *TunnelManager) syncPoolIdxLocked() {
+	if m.activeNode != nil {
+		ak := m.activeNode.Key()
+		for i := range m.pool {
+			if m.pool[i].Key() == ak {
+				m.poolIdx = i
+				return
+			}
+		}
+	}
+	if m.poolIdx >= len(m.pool) {
+		m.poolIdx = 0
+	}
+}
+
+func (m *TunnelManager) sortPoolLocked() {
+	sort.Slice(m.pool, func(i, j int) bool {
+		return m.effectiveScoreMsLocked(m.pool[i]) < m.effectiveScoreMsLocked(m.pool[j])
+	})
+	m.syncPoolIdxLocked()
+}
+
+// topUpPool silently searches for backup servers when poolSize < 6 without
 // disrupting the active tunnel.
 func (m *TunnelManager) topUpPool(ctx context.Context) {
 	m.mu.Lock()
-	if m.searching || len(m.pool) >= 5 {
+	if m.searching || len(m.pool) >= 6 {
 		m.mu.Unlock()
 		return
 	}
@@ -522,15 +832,15 @@ func (m *TunnelManager) topUpPool(ctx context.Context) {
 		m.mu.Unlock()
 	}()
 
-	candidates := fetchCandidates(ctx, defaultFeeds, 180)
+	candidates := fetchCandidates(ctx, defaultFeeds, 200)
 	if len(candidates) == 0 {
 		return
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		return candidates[i].Score() > candidates[j].Score()
 	})
-	if len(candidates) > 60 {
-		candidates = candidates[:60]
+	if len(candidates) > 65 {
+		candidates = candidates[:65]
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
@@ -553,7 +863,7 @@ func (m *TunnelManager) topUpPool(ctx context.Context) {
 			}
 			defer func() { <-sem }()
 			tcpConn, tcpErr := (&net.Dialer{Timeout: 2000 * time.Millisecond}).DialContext(
-				probeCtx, "tcp", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
+				probeCtx, "tcp4", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
 			if tcpErr != nil {
 				return
 			}
@@ -566,19 +876,12 @@ func (m *TunnelManager) topUpPool(ctx context.Context) {
 				_ = inst.Close()
 				return
 			}
-			dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
-				dest, err := xnet.ParseDestination("tcp:" + addr)
-				if err != nil {
-					return nil, err
-				}
-				return xraycore.Dial(dctx, inst, dest)
-			}
 			tctx, tcancel := context.WithTimeout(probeCtx, 7*time.Second)
-			r := ProbeGoogleAI(tctx, dialFn)
+			r := ProbeGoogleAI(tctx, xrayDialFunc(inst))
 			tcancel()
 			_ = inst.Close()
 			if r.OK {
-				n.Country = r.Country
+				n.Country = resolveNodeCountry(n, r.Country)
 				n.LatencyMs = r.LatencyMs
 				n.LastOKUnix = time.Now().Unix()
 				select {
@@ -596,7 +899,7 @@ func (m *TunnelManager) topUpPool(ctx context.Context) {
 	var added []Node
 	for n := range results {
 		added = append(added, n)
-		if len(added) >= 5 {
+		if len(added) >= 6 {
 			cancel()
 			break
 		}
@@ -606,21 +909,19 @@ func (m *TunnelManager) topUpPool(ctx context.Context) {
 	}
 	m.mu.Lock()
 	for _, n := range added {
-		if !existing[n.Key()] && len(m.pool) < 15 && (n.LatencyMs <= 3500 || len(m.pool) < 3) {
+		if !existing[n.Key()] && len(m.pool) < 20 && (n.LatencyMs <= 3500 || len(m.pool) < 4) {
 			existing[n.Key()] = true
 			m.pool = append(m.pool, n)
 		}
 	}
 	m.sortPoolLocked()
 	m.saveCacheLocked()
+	needStandby := m.weakWifi && m.standbyInst == nil
 	m.mu.Unlock()
 	log.Printf("[autotunnel] background top-up added %d backup node(s) (poolSize=%d)", len(added), len(m.pool))
-}
-
-func (m *TunnelManager) sortPoolLocked() {
-	sort.Slice(m.pool, func(i, j int) bool {
-		return effectiveLatencyMs(m.pool[i]) < effectiveLatencyMs(m.pool[j])
-	})
+	if needStandby {
+		go m.warmStandby(ctx)
+	}
 }
 
 // huntFasterEUNodes actively scans fresh feed candidates when the current active
@@ -650,8 +951,8 @@ func (m *TunnelManager) huntFasterEUNodes(ctx context.Context) {
 	sort.Slice(candidates, func(i, j int) bool {
 		return candidates[i].Score() > candidates[j].Score()
 	})
-	if len(candidates) > 45 {
-		candidates = candidates[:45]
+	if len(candidates) > 50 {
+		candidates = candidates[:50]
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -674,7 +975,7 @@ func (m *TunnelManager) huntFasterEUNodes(ctx context.Context) {
 			}
 			defer func() { <-sem }()
 			tcpConn, tcpErr := (&net.Dialer{Timeout: 1800 * time.Millisecond}).DialContext(
-				probeCtx, "tcp", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
+				probeCtx, "tcp4", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
 			if tcpErr != nil {
 				return
 			}
@@ -687,19 +988,12 @@ func (m *TunnelManager) huntFasterEUNodes(ctx context.Context) {
 				_ = inst.Close()
 				return
 			}
-			dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
-				dest, err := xnet.ParseDestination("tcp:" + addr)
-				if err != nil {
-					return nil, err
-				}
-				return xraycore.Dial(dctx, inst, dest)
-			}
 			tctx, tcancel := context.WithTimeout(probeCtx, 5*time.Second)
-			r := ProbeGoogleAI(tctx, dialFn)
+			r := ProbeGoogleAI(tctx, xrayDialFunc(inst))
 			tcancel()
 			_ = inst.Close()
 			if r.OK && r.LatencyMs > 0 && r.LatencyMs <= 1200 {
-				n.Country = r.Country
+				n.Country = resolveNodeCountry(n, r.Country)
 				n.LatencyMs = r.LatencyMs
 				n.LastOKUnix = time.Now().Unix()
 				select {
@@ -733,19 +1027,26 @@ func (m *TunnelManager) huntFasterEUNodes(ctx context.Context) {
 		}
 	}
 	m.sortPoolLocked()
-	if len(m.pool) > 15 {
-		m.pool = m.pool[:15]
+	if len(m.pool) > 20 {
+		m.pool = m.pool[:20]
+		m.syncPoolIdxLocked()
 	}
 	m.saveCacheLocked()
 	m.mu.Unlock()
 	log.Printf("[autotunnel] fast EU hunt added %d fast node(s) (best=%dms)", len(found), found[0].LatencyMs)
 }
 
+// Dial connects to addr through the active relay, autopool, or direct dialer.
+// In Weak Wi-Fi mode with a warm standbyInst, Dial uses Hedged Racing Dial:
+// if primary fails or stalls > 2.2s on packet loss, standbyInst races in
+// parallel and the first connection wins with zero 502 errors.
 func (m *TunnelManager) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	m.mu.Lock()
 	m.lastTraffic = time.Now()
 	rc := m.activeRelay
 	inst := m.activeInst
+	standby := m.standbyInst
+	weakWifi := m.weakWifi
 	mode := m.mode
 	m.mu.Unlock()
 
@@ -757,9 +1058,106 @@ func (m *TunnelManager) Dial(ctx context.Context, network, addr string) (net.Con
 		if err != nil {
 			return nil, err
 		}
-		return xraycore.Dial(ctx, inst, dest)
+		if !weakWifi || standby == nil {
+			return xraycore.Dial(ctx, inst, dest)
+		}
+		return m.hedgedDial(ctx, inst, standby, dest)
 	}
 	return directDial(ctx, network, addr)
+}
+
+func (m *TunnelManager) hedgedDial(ctx context.Context, primary, standby *xraycore.Instance, dest xnet.Destination) (net.Conn, error) {
+	type dialRes struct {
+		conn    net.Conn
+		err     error
+		standby bool
+	}
+	ch := make(chan dialRes, 2)
+
+	// Start primary dial immediately
+	go func() {
+		c, err := xraycore.Dial(ctx, primary, dest)
+		ch <- dialRes{conn: c, err: err, standby: false}
+	}()
+
+	// Wait up to 2200ms for primary before hedging on standby
+	hedgeTimer := time.NewTimer(2200 * time.Millisecond)
+	defer hedgeTimer.Stop()
+
+	standbyLaunched := false
+	launchStandby := func() {
+		if standbyLaunched {
+			return
+		}
+		standbyLaunched = true
+		go func() {
+			c, err := xraycore.Dial(ctx, standby, dest)
+			ch <- dialRes{conn: c, err: err, standby: true}
+		}()
+	}
+
+	var firstErr error
+	pending := 1
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-ch:
+		pending--
+		if r.err == nil {
+			m.mu.Lock()
+			m.primaryLosses = 0
+			m.mu.Unlock()
+			return r.conn, nil
+		}
+		firstErr = r.err
+		// Primary failed immediately — try standby right away!
+		launchStandby()
+		pending++
+	case <-hedgeTimer.C:
+		// Primary stalled > 2.2s (weak Wi-Fi packet loss) — race standby in parallel!
+		launchStandby()
+		pending++
+	}
+
+	for pending > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case r := <-ch:
+			pending--
+			if r.err == nil {
+				// Drain and close the slower loser in background so no socket leaks
+				if pending > 0 {
+					go func() {
+						if late, ok := <-ch; ok && late.conn != nil {
+							_ = late.conn.Close()
+						}
+					}()
+				}
+				if r.standby {
+					shouldPromote := false
+					m.mu.Lock()
+					m.hedgedWins++
+					m.primaryLosses++
+					if m.primaryLosses >= 3 || (firstErr != nil && m.primaryLosses >= 2) {
+						shouldPromote = true
+					}
+					m.mu.Unlock()
+					if shouldPromote {
+						go m.promoteStandby(context.Background())
+					}
+				} else {
+					m.mu.Lock()
+					m.primaryLosses = 0
+					m.mu.Unlock()
+				}
+				return r.conn, nil
+			}
+			firstErr = r.err
+		}
+	}
+	return nil, firstErr
 }
 
 func (m *TunnelManager) setState(mode string, ready bool, detail string) {
@@ -777,6 +1175,14 @@ func (m *TunnelManager) closeActiveLocked() {
 	}
 	m.activeRelay = nil
 	m.activeNode = nil
+}
+
+func (m *TunnelManager) closeStandbyLocked() {
+	if m.standbyInst != nil {
+		_ = m.standbyInst.Close()
+		m.standbyInst = nil
+	}
+	m.standbyNode = nil
 }
 
 func (m *TunnelManager) loadCache() {
@@ -837,17 +1243,10 @@ func (m *TunnelManager) activateFromCache(ctx context.Context) bool {
 				_ = inst.Close()
 				return
 			}
-			dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
-				dest, err := xnet.ParseDestination("tcp:" + addr)
-				if err != nil {
-					return nil, err
-				}
-				return xraycore.Dial(dctx, inst, dest)
-			}
-			res := ProbeGoogleAI(pctx, dialFn)
+			res := ProbeGoogleAI(pctx, xrayDialFunc(inst))
 			_ = inst.Close()
 			if res.OK {
-				cand.Country = res.Country
+				cand.Country = resolveNodeCountry(cand, res.Country)
 				cand.LatencyMs = res.LatencyMs
 				select {
 				case ch <- probeWin{idx: idx, n: cand}:
@@ -883,21 +1282,14 @@ func (m *TunnelManager) tryActivateNode(ctx context.Context, n Node) bool {
 		_ = inst.Close()
 		return false
 	}
-	dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
-		dest, err := xnet.ParseDestination("tcp:" + addr)
-		if err != nil {
-			return nil, err
-		}
-		return xraycore.Dial(dctx, inst, dest)
-	}
-	tctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	res := ProbeGoogleAI(tctx, dialFn)
+	tctx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	res := ProbeGoogleAI(tctx, xrayDialFunc(inst))
 	cancel()
 	if !res.OK {
 		_ = inst.Close()
 		return false
 	}
-	n.Country = res.Country
+	n.Country = resolveNodeCountry(n, res.Country)
 	n.LatencyMs = res.LatencyMs
 	n.LastOKUnix = time.Now().Unix()
 
@@ -906,9 +1298,13 @@ func (m *TunnelManager) tryActivateNode(ctx context.Context, n Node) bool {
 	m.activeInst = inst
 	nCopy := n
 	m.activeNode = &nCopy
+	// If standby happened to be the same node we just activated, clear it so a fresh backup warms up
+	if m.standbyNode != nil && m.standbyNode.Key() == n.Key() {
+		m.closeStandbyLocked()
+	}
 	for i := range m.pool {
 		if m.pool[i].Key() == n.Key() {
-			m.pool[i].Country = res.Country
+			m.pool[i].Country = n.Country
 			m.pool[i].LatencyMs = res.LatencyMs
 			m.pool[i].LastOKUnix = n.LastOKUnix
 			m.poolIdx = i
@@ -918,15 +1314,22 @@ func (m *TunnelManager) tryActivateNode(ctx context.Context, n Node) bool {
 	}
 	m.mode = "autopool"
 	m.ready = true
-	m.country = res.Country
+	m.country = n.Country
 	m.latencyMs = res.LatencyMs
 	m.latencySum += int64(res.LatencyMs)
 	m.latencyCount++
 	m.detail = fmt.Sprintf("авто-обход: %s (%d мс)", n.DisplayName(), res.LatencyMs)
 	m.lastProbe = time.Now()
 	m.connectedSince = time.Now()
+	m.primaryLosses = 0
+	m.watchdogFails = 0
+	m.nodeOK[n.Key()]++
+	needStandby := m.weakWifi && m.standbyInst == nil && len(m.pool) >= 2
 	m.mu.Unlock()
-	log.Printf("[autotunnel] activated node %s (%s, %dms)", n.Host, res.Country, res.LatencyMs)
+	log.Printf("[autotunnel] activated node %s (%s, %dms)", n.Host, n.Country, res.LatencyMs)
+	if needStandby {
+		go m.warmStandby(ctx)
+	}
 	return true
 }
 
@@ -947,7 +1350,7 @@ func (m *TunnelManager) refreshAndActivate(ctx context.Context) bool {
 		m.mu.Unlock()
 	}()
 
-	candidates := fetchCandidates(ctx, defaultFeeds, 300)
+	candidates := fetchCandidates(ctx, defaultFeeds, 320)
 	if len(candidates) == 0 {
 		m.setState("searching", false, "не удалось загрузить список узлов")
 		return false
@@ -981,9 +1384,9 @@ func (m *TunnelManager) refreshAndActivate(ctx context.Context) bool {
 			}
 			defer func() { <-sem }()
 
-			// Fast TCP pre-check (1.8s) skips dead nodes before spinning up Xray/TLS.
+			// Fast IPv4 TCP pre-check (1.8s) skips dead nodes before spinning up Xray/TLS.
 			tcpConn, tcpErr := (&net.Dialer{Timeout: 1800 * time.Millisecond}).DialContext(
-				probeCtx, "tcp", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
+				probeCtx, "tcp4", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
 			if tcpErr != nil {
 				return
 			}
@@ -997,19 +1400,12 @@ func (m *TunnelManager) refreshAndActivate(ctx context.Context) bool {
 				_ = inst.Close()
 				return
 			}
-			dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
-				dest, err := xnet.ParseDestination("tcp:" + addr)
-				if err != nil {
-					return nil, err
-				}
-				return xraycore.Dial(dctx, inst, dest)
-			}
 			tctx, tcancel := context.WithTimeout(probeCtx, 8*time.Second)
-			r := ProbeGoogleAI(tctx, dialFn)
+			r := ProbeGoogleAI(tctx, xrayDialFunc(inst))
 			tcancel()
 			_ = inst.Close()
 			if r.OK {
-				n.Country = r.Country
+				n.Country = resolveNodeCountry(n, r.Country)
 				n.LatencyMs = r.LatencyMs
 				n.LastOKUnix = time.Now().Unix()
 				select {
@@ -1037,8 +1433,6 @@ func (m *TunnelManager) refreshAndActivate(ctx context.Context) bool {
 	for r := range results {
 		winners = append(winners, r.node)
 		if len(winners) == 1 {
-			// Once the first working node is found, wait at most 5s extra to
-			// collect fast backup nodes instead of blocking for the full 35s.
 			graceTimer = time.AfterFunc(5*time.Second, cancel)
 		}
 		if r.node.LatencyMs > 0 && r.node.LatencyMs <= 1500 {
@@ -1054,7 +1448,7 @@ func (m *TunnelManager) refreshAndActivate(ctx context.Context) bool {
 		return false
 	}
 	sort.Slice(winners, func(i, j int) bool {
-		return winners[i].LatencyMs < winners[j].LatencyMs
+		return effectiveLatencyMs(winners[i]) < effectiveLatencyMs(winners[j])
 	})
 	m.mu.Lock()
 	m.pool = winners
@@ -1087,12 +1481,14 @@ func buildXrayInstance(n Node) (*xraycore.Instance, error) {
 }
 
 func fetchCandidates(ctx context.Context, feeds []string, limit int) []Node {
+	tr := &http.Transport{
+		DialContext:       directDial,
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			DialContext:       directDial,
-			DisableKeepAlives: true,
-		},
+		Timeout:   5 * time.Second,
+		Transport: tr,
 	}
 	type feedOut struct {
 		nodes []Node

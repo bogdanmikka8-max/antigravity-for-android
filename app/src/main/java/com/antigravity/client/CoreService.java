@@ -517,7 +517,7 @@ public class CoreService extends Service {
         // change our lightweight tools (pkg/webdesk/curl/agutil) finish in ~1-2s
         // instead of re-decompressing the 246 MB engine.gzip every time.
         String wantEngine = "2.43.1-patchelf2";
-        String want = "2.43.1-v2.3";
+        String want = "2.43.1-v2.5";
 
         String curInstalled = readString(marker);
         boolean hasCore = coreFile.isFile() && coreFile.length() > 100_000_000L;
@@ -1455,6 +1455,8 @@ public class CoreService extends Service {
         if (nm != null) nm.unregister();
     }
 
+    private long lastResolvReprobeMs = 0L;
+
     private void refreshResolv(String why) {
         try {
             consecutivePortFails = 0; // network handover is not an engine hang
@@ -1462,7 +1464,11 @@ public class CoreService extends Service {
             writeResolvConf(new File(getFilesDir(), "etc/resolv.conf"));
             writeGlibcEtc();
             if (AutoTunnelSettings.isEnabled(this)) {
-                AutoTunnelClient.reprobeAsync();
+                long now = System.currentTimeMillis();
+                if (now - lastResolvReprobeMs >= 15_000L) {
+                    lastResolvReprobeMs = now;
+                    AutoTunnelClient.reprobeAsync();
+                }
             }
             Log.i(TAG, "resolv.conf + DNS caches refreshed (" + why + ")");
         } catch (Exception e) {
@@ -1522,6 +1528,7 @@ public class CoreService extends Service {
             cmd.add("127.0.0.1:" + AutoTunnelSettings.CONTROL_PORT);
             cmd.add("-cache");
             cmd.add(new File(getFilesDir(), "autotunnel_cache.json").getAbsolutePath());
+            cmd.add("-weak-wifi=" + AutoTunnelSettings.isWeakWifiMode(this));
             String relayUrl = AutoTunnelSettings.getRelayUrl(this);
             if (!relayUrl.isEmpty()) {
                 cmd.add("-relay");

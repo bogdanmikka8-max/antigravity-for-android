@@ -29,9 +29,16 @@ func serveSOCKS5(ctx context.Context, ln net.Listener, mgr *TunnelManager) {
 	}
 }
 
+func closeWriteIfPossible(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+}
+
 func handleSOCKS5Conn(ctx context.Context, c net.Conn, mgr *TunnelManager) {
 	defer func() { _ = c.Close() }()
-	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+	tuneTCPConn(c)
+	_ = c.SetDeadline(time.Now().Add(25 * time.Second))
 
 	// Greeting: VER, NMETHODS, METHODS...
 	hdr := make([]byte, 2)
@@ -99,6 +106,7 @@ func handleSOCKS5Conn(ctx context.Context, c net.Conn, mgr *TunnelManager) {
 		return
 	}
 	defer func() { _ = up.Close() }()
+	tuneTCPConn(up)
 
 	// Success reply
 	if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
@@ -106,10 +114,24 @@ func handleSOCKS5Conn(ctx context.Context, c net.Conn, mgr *TunnelManager) {
 	}
 	_ = c.SetDeadline(time.Time{})
 
+	// Half-close aware bidirectional copy: when one side finishes sending,
+	// propagate FIN so final SSE/HTTP chunks on slow Wi-Fi are not truncated.
 	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(up, c); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(c, up); done <- struct{}{} }()
+	go func() {
+		_, _ = io.Copy(up, c)
+		closeWriteIfPossible(up)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(c, up)
+		closeWriteIfPossible(c)
+		done <- struct{}{}
+	}()
 	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 func fmtListenAddr(addr string) string {

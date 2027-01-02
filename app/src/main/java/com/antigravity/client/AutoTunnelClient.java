@@ -28,6 +28,7 @@ final class AutoTunnelClient {
     private static volatile boolean searching;
     private static volatile String cachedMode = "";
     private static volatile String cachedCountry = "";
+    private static volatile String cachedStandbyCountry = "";
     private static volatile int cachedLatencyMs = 0;
     private static volatile long lastFailNotifyMs;
 
@@ -140,6 +141,7 @@ final class AutoTunnelClient {
                 boolean ready = obj.optBoolean("ready", false);
                 cachedMode = mode;
                 cachedCountry = obj.optString("country", "");
+                cachedStandbyCountry = obj.optString("standbyCountry", "");
                 cachedLatencyMs = obj.optInt("latencyMs", 0);
                 bypassActive = ready && ("autopool".equals(mode) || "relay".equals(mode));
                 searching = !ready && ("probing".equals(mode) || "searching".equals(mode));
@@ -159,9 +161,10 @@ final class AutoTunnelClient {
     static String shortBadge() {
         if (bypassActive) {
             if (!cachedCountry.isEmpty()) {
-                return cachedLatencyMs > 0
+                String base = cachedLatencyMs > 0
                         ? "обход " + cachedCountry + " · " + cachedLatencyMs + " мс"
                         : "обход " + cachedCountry;
+                return cachedStandbyCountry.isEmpty() ? base : base + " · 2x";
             }
             return "авто-обход";
         }
@@ -199,11 +202,13 @@ final class AutoTunnelClient {
             if (!country.isEmpty()) sb.append(" · ").append(country);
             else if (!node.isEmpty()) sb.append(" · ").append(node);
             if (latencyMs > 0) sb.append(" · ").append(latencyMs).append(" мс");
+            String standbyNode = st.optString("standbyNode", "");
+            if (!standbyNode.isEmpty()) sb.append(" · горячий резерв: ").append(standbyNode);
             long uptimeSec = st.optLong("uptimeSec", 0L);
             if (uptimeSec >= 60) sb.append(" · ").append(uptimeSec / 60).append(" мин");
             int failovers = st.optInt("failovers", 0);
             if (failovers > 0) sb.append(" · перекл.: ").append(failovers);
-            if (poolSize > 1) sb.append(" (резерв: ").append(poolSize - 1).append(")");
+            if (poolSize > 1) sb.append(" (пул: ").append(poolSize).append(")");
             sb.append(" ✓");
             return sb.toString();
         }
@@ -317,6 +322,12 @@ final class AutoTunnelClient {
             if (c != null) c.disconnect();
         }
         return null;
+    }
+
+    /** Toggles Weak Wi-Fi Boost live inside the running ag-autotunnel daemon. */
+    static void setWeakWifiModeAsync(boolean on) {
+        invalidateCache();
+        new Thread(() -> postQuiet("/weakwifi?on=" + (on ? "1" : "0")), "autotunnel-weakwifi").start();
     }
 
     /** Triggers a direct-vs-bypass re-probe (e.g. Wi-Fi <-> 4G or VPN toggled). */

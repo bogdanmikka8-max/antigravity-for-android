@@ -16,16 +16,42 @@ import (
 	"time"
 )
 
+const (
+	dnsFreshTTL = 5 * time.Minute
+	dnsStaleTTL = 30 * time.Minute
+)
+
 var (
 	dnsMu      sync.RWMutex
 	dnsServers []string
 	dnsRR      atomic.Uint64
+
+	dnsCacheMu      sync.RWMutex
+	dnsCache        = map[string]dnsCacheEntry{}
+	dnsRefreshingMu sync.Mutex
+	dnsRefreshing   = map[string]bool{}
+
+	dohClient = &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     60 * time.Second,
+		},
+	}
 )
 
-// initAndroidDNS configures net.DefaultResolver to use DNS servers from
-// $HOME/etc/resolv.conf (written by CoreService) plus clean public fallbacks,
-// rotating across servers on each dial so Go's resolver never gets stuck on a
-// single unreachable/poisoned UDP nameserver.
+type dnsCacheEntry struct {
+	ips        []string
+	freshUntil time.Time
+	staleUntil time.Time
+}
+
+// initAndroidDNS configures net.DefaultResolver to use clean public DNS servers
+// plus $HOME/etc/resolv.conf (written by CoreService), rotating across servers
+// on each dial so Go's resolver never gets stuck on a single unreachable UDP
+// nameserver on weak Wi-Fi.
 func initAndroidDNS() {
 	refreshAndroidDNS()
 	net.DefaultResolver = &net.Resolver{
@@ -37,11 +63,18 @@ func initAndroidDNS() {
 			}
 			idx := int(dnsRR.Add(1)-1) % len(servers)
 			srv := servers[idx]
-			proto := "udp"
+			proto := "udp4"
 			if strings.HasPrefix(network, "tcp") {
-				proto = "tcp"
+				proto = "tcp4"
 			}
-			d := &net.Dialer{Timeout: 2500 * time.Millisecond}
+			if ip := net.ParseIP(srv); ip != nil && ip.To4() == nil {
+				if strings.HasPrefix(network, "tcp") {
+					proto = "tcp"
+				} else {
+					proto = "udp"
+				}
+			}
+			d := &net.Dialer{Timeout: 1800 * time.Millisecond}
 			return d.DialContext(ctx, proto, net.JoinHostPort(srv, "53"))
 		},
 	}
@@ -61,8 +94,8 @@ func refreshAndroidDNS() {
 		seen[ip] = true
 		found = append(found, ip)
 	}
-	// Put clean public DNS first, then system DNS from resolv.conf as fallback.
-	for _, pub := range []string{"1.1.1.1", "8.8.8.8", "9.9.9.9", "94.140.14.14"} {
+	// Clean fast public IPv4 resolvers first, then system DNS from resolv.conf.
+	for _, pub := range []string{"1.1.1.1", "8.8.8.8", "9.9.9.9", "94.140.14.14", "1.0.0.1"} {
 		add(pub)
 	}
 	home := os.Getenv("HOME")
@@ -104,77 +137,218 @@ func getDNSServers() []string {
 	return out
 }
 
-var (
-	dohMu    sync.RWMutex
-	dohCache = map[string]dohEntry{}
-)
-
-type dohEntry struct {
-	ips     []string
-	expires time.Time
+func putDNSCache(host string, ips []string) {
+	if host == "" || len(ips) == 0 {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(host))
+	cp := append([]string(nil), ips...)
+	now := time.Now()
+	dnsCacheMu.Lock()
+	dnsCache[key] = dnsCacheEntry{
+		ips:        cp,
+		freshUntil: now.Add(dnsFreshTTL),
+		staleUntil: now.Add(dnsStaleTTL),
+	}
+	dnsCacheMu.Unlock()
 }
 
-// resolveDoH resolves host A-records via HTTPS DoH (1.1.1.1 / dns.google) as a
-// fallback when ISP UDP:53 is poisoned or blocked.
+// resolveCachedIPv4 resolves host to IPv4 addresses with an in-memory
+// stale-while-revalidate cache and parallel UDP DNS race + DoH fallback.
+// On weak/lossy Wi-Fi this eliminates multi-second UDP DNS packet-loss stalls.
+func resolveCachedIPv4(ctx context.Context, host string) []string {
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return []string{host}
+	}
+	key := strings.ToLower(host)
+	now := time.Now()
+
+	dnsCacheMu.RLock()
+	ent, ok := dnsCache[key]
+	dnsCacheMu.RUnlock()
+	if ok && len(ent.ips) > 0 {
+		if now.Before(ent.freshUntil) {
+			return ent.ips
+		}
+		if now.Before(ent.staleUntil) {
+			// Return stale entry immediately (0ms latency) and refresh in background.
+			triggerAsyncDNSRefresh(key)
+			return ent.ips
+		}
+	}
+
+	ips := lookupIPv4Race(ctx, key)
+	if len(ips) > 0 {
+		putDNSCache(key, ips)
+		return ips
+	}
+	// If lookup failed but we still have an expired cached IP, prefer it over failing.
+	if ok && len(ent.ips) > 0 {
+		return ent.ips
+	}
+	return nil
+}
+
+func triggerAsyncDNSRefresh(host string) {
+	dnsRefreshingMu.Lock()
+	if dnsRefreshing[host] {
+		dnsRefreshingMu.Unlock()
+		return
+	}
+	dnsRefreshing[host] = true
+	dnsRefreshingMu.Unlock()
+
+	go func() {
+		defer func() {
+			dnsRefreshingMu.Lock()
+			delete(dnsRefreshing, host)
+			dnsRefreshingMu.Unlock()
+		}()
+		rctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if ips := lookupIPv4Race(rctx, host); len(ips) > 0 {
+			putDNSCache(host, ips)
+		}
+	}()
+}
+
+// lookupIPv4Race queries two distinct DNS servers in parallel over UDP to
+// survive packet loss on weak Wi-Fi, falling back to parallel DoH on failure.
+func lookupIPv4Race(ctx context.Context, host string) []string {
+	servers := getDNSServers()
+	var targets []string
+	for _, s := range servers {
+		if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+			targets = append(targets, s)
+			if len(targets) >= 2 {
+				break
+			}
+		}
+	}
+	if len(targets) == 0 {
+		targets = []string{"1.1.1.1", "8.8.8.8"}
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	ch := make(chan []string, len(targets))
+	var wg sync.WaitGroup
+	for _, srv := range targets {
+		wg.Add(1)
+		go func(dnsSrv string) {
+			defer wg.Done()
+			res := &net.Resolver{
+				PreferGo: true,
+				Dial: func(dctx context.Context, network, address string) (net.Conn, error) {
+					d := &net.Dialer{Timeout: 1500 * time.Millisecond}
+					return d.DialContext(dctx, "udp4", net.JoinHostPort(dnsSrv, "53"))
+				},
+			}
+			addrs, err := res.LookupIP(rctx, "ip4", host)
+			if err != nil || len(addrs) == 0 {
+				return
+			}
+			var ips []string
+			for _, a := range addrs {
+				if v4 := a.To4(); v4 != nil {
+					ips = append(ips, v4.String())
+				}
+			}
+			if len(ips) > 0 {
+				select {
+				case ch <- ips:
+				default:
+				}
+			}
+		}(srv)
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
+	if ips, ok := <-ch; ok && len(ips) > 0 {
+		cancel()
+		return ips
+	}
+	return resolveDoH(ctx, host)
+}
+
+// resolveDoH resolves host A-records by racing Cloudflare and Google DoH
+// endpoints concurrently as a fallback when ISP UDP:53 is lossy or poisoned.
 func resolveDoH(ctx context.Context, host string) []string {
 	if net.ParseIP(host) != nil {
 		return []string{host}
 	}
-	dohMu.RLock()
-	if ent, ok := dohCache[host]; ok && time.Now().Before(ent.expires) {
-		dohMu.RUnlock()
+	key := strings.ToLower(strings.TrimSpace(host))
+	dnsCacheMu.RLock()
+	if ent, ok := dnsCache[key]; ok && len(ent.ips) > 0 && time.Now().Before(ent.freshUntil) {
+		dnsCacheMu.RUnlock()
 		return ent.ips
 	}
-	dohMu.RUnlock()
+	dnsCacheMu.RUnlock()
 
-	client := &http.Client{
-		Timeout: 3 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
-			DisableKeepAlives: true,
-		},
-	}
 	endpoints := []string{
-		"https://1.1.1.1/dns-query?name=" + host + "&type=A",
-		"https://dns.google/resolve?name=" + host + "&type=A",
+		"https://1.1.1.1/dns-query?name=" + key + "&type=A",
+		"https://dns.google/resolve?name=" + key + "&type=A",
 	}
-	var ips []string
+	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	ch := make(chan []string, len(endpoints))
+	var wg sync.WaitGroup
 	for _, u := range endpoints {
-		tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		req, err := http.NewRequestWithContext(tctx, http.MethodGet, u, nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		req.Header.Set("Accept", "application/dns-json")
-		resp, err := client.Do(req)
-		cancel()
-		if err != nil {
-			continue
-		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
-		_ = resp.Body.Close()
-		var parsed struct {
-			Answer []struct {
-				Type int    `json:"type"`
-				Data string `json:"data"`
-			} `json:"Answer"`
-		}
-		if json.Unmarshal(b, &parsed) == nil {
+		wg.Add(1)
+		go func(endpoint string) {
+			defer wg.Done()
+			req, err := http.NewRequestWithContext(dctx, http.MethodGet, endpoint, nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("Accept", "application/dns-json")
+			resp, err := dohClient.Do(req)
+			if err != nil {
+				return
+			}
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+			_ = resp.Body.Close()
+			var parsed struct {
+				Answer []struct {
+					Type int    `json:"type"`
+					Data string `json:"data"`
+				} `json:"Answer"`
+			}
+			if json.Unmarshal(b, &parsed) != nil {
+				return
+			}
+			var ips []string
 			for _, a := range parsed.Answer {
 				if a.Type == 1 && net.ParseIP(a.Data) != nil {
 					ips = append(ips, a.Data)
 				}
 			}
-		}
-		if len(ips) > 0 {
-			break
-		}
+			if len(ips) > 0 {
+				select {
+				case ch <- ips:
+				default:
+				}
+			}
+		}(u)
 	}
-	if len(ips) > 0 {
-		dohMu.Lock()
-		dohCache[host] = dohEntry{ips: ips, expires: time.Now().Add(3 * time.Minute)}
-		dohMu.Unlock()
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
+	if ips, ok := <-ch; ok && len(ips) > 0 {
+		cancel()
+		putDNSCache(key, ips)
+		return ips
 	}
-	return ips
+	return nil
 }

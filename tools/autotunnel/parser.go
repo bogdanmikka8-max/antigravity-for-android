@@ -55,8 +55,55 @@ func (n Node) DisplayName() string {
 	return fmt.Sprintf("%s:%d", n.Host, n.Port)
 }
 
-// Score prioritizes protocols that survive strict DPI/mobile networks
-// (VLESS+Reality first, then VLESS/Trojan+TLS, then Shadowsocks) and
+// InferCountryFromName extracts a best-effort ISO-2 country code from flag
+// emojis or country names inside a node remark. Used as a fallback when
+// Cloudflare trace times out on weak Wi-Fi so the server list stays readable.
+func InferCountryFromName(name string) string {
+	if strings.TrimSpace(name) == "" {
+		return ""
+	}
+	flagMap := []struct {
+		token string
+		code  string
+	}{
+		{"🇩🇪", "DE"}, {"🇳🇱", "NL"}, {"🇫🇮", "FI"}, {"🇵🇱", "PL"},
+		{"🇨🇭", "CH"}, {"🇬🇧", "GB"}, {"🇸🇪", "SE"}, {"🇫🇷", "FR"},
+		{"🇦🇹", "AT"}, {"🇨🇿", "CZ"}, {"🇳🇴", "NO"}, {"🇩🇰", "DK"},
+		{"🇮🇪", "IE"}, {"🇪🇸", "ES"}, {"🇮🇹", "IT"}, {"🇱🇹", "LT"},
+		{"🇱🇻", "LV"}, {"🇪🇪", "EE"}, {"🇷🇴", "RO"}, {"🇧🇬", "BG"},
+		{"🇺🇸", "US"}, {"🇨🇦", "CA"}, {"🇯🇵", "JP"}, {"🇸🇬", "SG"},
+		{"🇦🇺", "AU"}, {"🇰🇷", "KR"}, {"🇹🇷", "TR"},
+	}
+	for _, fm := range flagMap {
+		if strings.Contains(name, fm.token) {
+			return fm.code
+		}
+	}
+	up := strings.ToUpper(name)
+	wordMap := []struct {
+		token string
+		code  string
+	}{
+		{"GERMANY", "DE"}, {"FRANKFURT", "DE"}, {"NETHERLANDS", "NL"}, {"AMSTERDAM", "NL"},
+		{"FINLAND", "FI"}, {"HELSINKI", "FI"}, {"POLAND", "PL"}, {"WARSAW", "PL"},
+		{"SWITZERLAND", "CH"}, {"ZURICH", "CH"}, {"UNITED KINGDOM", "GB"}, {"LONDON", "GB"},
+		{"SWEDEN", "SE"}, {"STOCKHOLM", "SE"}, {"FRANCE", "FR"}, {"PARIS", "FR"},
+		{"AUSTRIA", "AT"}, {"VIENNA", "AT"}, {"CZECH", "CZ"}, {"PRAGUE", "CZ"},
+		{"NORWAY", "NO"}, {"DENMARK", "DK"}, {"IRELAND", "IE"}, {"SPAIN", "ES"},
+		{"ITALY", "IT"}, {"LITHUANIA", "LT"}, {"LATVIA", "LV"}, {"ESTONIA", "EE"},
+		{"ROMANIA", "RO"}, {"BULGARIA", "BG"}, {"UNITED STATES", "US"}, {"USA", "US"},
+		{"CANADA", "CA"}, {"JAPAN", "JP"}, {"TOKYO", "JP"}, {"SINGAPORE", "SG"},
+	}
+	for _, wm := range wordMap {
+		if strings.Contains(up, wm.token) {
+			return wm.code
+		}
+	}
+	return ""
+}
+
+// Score prioritizes protocols that survive strict DPI and lossy Wi-Fi/mobile
+// networks (VLESS+Reality first, then VLESS/Trojan+TLS, then Shadowsocks) and
 // penalizes nodes tagged with geo-restricted regions.
 func (n Node) Score() int {
 	s := 0
@@ -147,6 +194,11 @@ func ParseNodeURI(raw string) (Node, error) {
 	}
 	if err := validateNode(n); err != nil {
 		return Node{}, err
+	}
+	if n.Country == "" {
+		if hint := InferCountryFromName(n.Name); hint != "" && !restrictedCountries[hint] {
+			n.Country = hint
+		}
 	}
 	n.URI = raw
 	return n, nil
@@ -480,8 +532,30 @@ func ParseFeedLines(body []byte) []Node {
 	return out
 }
 
-// BuildXrayJSON builds a minimal Xray-core JSON configuration with a single
-// outbound for the given Node (no inbounds required; traffic dials via core.Dial).
+// canUseMux returns true for transports that benefit from Xray connection
+// multiplexing over weak Wi-Fi (reusing one warm TLS socket instead of doing
+// repeated multi-second TLS handshakes). XTLS Vision, Reality, gRPC, and
+// SplitHTTP/XHTTP already handle framing/multiplexing or forbid Mux.
+func canUseMux(n Node) bool {
+	if n.Security == "reality" {
+		return false
+	}
+	if n.Flow == "xtls-rprx-vision" || n.Flow == "xtls-rprx-vision-udp443" {
+		return false
+	}
+	if n.Protocol == "shadowsocks" {
+		return false
+	}
+	switch n.Network {
+	case "grpc", "xhttp", "splithttp":
+		return false
+	}
+	return n.Protocol == "vmess" || n.Protocol == "trojan" || n.Protocol == "vless"
+}
+
+// BuildXrayJSON builds a minimal Xray-core JSON configuration with weak-Wi-Fi
+// TCP keepalive/NoDelay tuning, Anti-DPI TLS fragmentation, and Xray Mux for
+// eligible transports (no inbounds required; traffic dials via core.Dial).
 func BuildXrayJSON(n Node) ([]byte, error) {
 	var outbound map[string]any
 	switch n.Protocol {
@@ -532,6 +606,9 @@ func BuildXrayJSON(n Node) ([]byte, error) {
 					"password": n.ID,
 				}},
 			},
+			"streamSettings": map[string]any{
+				"sockopt": baseWeakWifiSockopt(),
+			},
 		}
 	case "vmess":
 		outbound = map[string]any{
@@ -553,6 +630,13 @@ func BuildXrayJSON(n Node) ([]byte, error) {
 		return nil, fmt.Errorf("unsupported protocol: %s", n.Protocol)
 	}
 
+	if canUseMux(n) {
+		outbound["mux"] = map[string]any{
+			"enabled":     true,
+			"concurrency": 4,
+		}
+	}
+
 	outbounds := []any{outbound}
 	// Anti-DPI TLS fragmentation outbound for non-Reality TLS servers: splits
 	// outgoing TLS ClientHello into small segments to bypass stateful SNI DPI.
@@ -564,8 +648,11 @@ func BuildXrayJSON(n Node) ([]byte, error) {
 				"fragment": map[string]any{
 					"packets":  "tlshello",
 					"length":   "10-30",
-					"interval": "5-15",
+					"interval": "2-8",
 				},
+			},
+			"streamSettings": map[string]any{
+				"sockopt": baseWeakWifiSockopt(),
 			},
 		})
 	}
@@ -579,6 +666,14 @@ func BuildXrayJSON(n Node) ([]byte, error) {
 	return json.Marshal(cfg)
 }
 
+func baseWeakWifiSockopt() map[string]any {
+	return map[string]any{
+		"tcpNoDelay":           true,
+		"tcpKeepAliveInterval": 15,
+		"tcpKeepAliveIdle":     30,
+	}
+}
+
 func buildStreamSettings(n Node) map[string]any {
 	netType := n.Network
 	if netType == "" || netType == "raw" {
@@ -590,6 +685,8 @@ func buildStreamSettings(n Node) map[string]any {
 	ss := map[string]any{
 		"network": netType,
 	}
+	sockopt := baseWeakWifiSockopt()
+
 	switch n.Security {
 	case "reality":
 		ss["security"] = "reality"
@@ -603,9 +700,7 @@ func buildStreamSettings(n Node) map[string]any {
 			rs["spiderX"] = n.SPX
 		}
 		ss["realitySettings"] = rs
-		ss["sockopt"] = map[string]any{
-			"tcpNoDelay": true,
-		}
+		ss["sockopt"] = sockopt
 	case "tls":
 		ss["security"] = "tls"
 		ts := map[string]any{
@@ -617,12 +712,11 @@ func buildStreamSettings(n Node) map[string]any {
 			ts["alpn"] = strings.Split(n.ALPN, ",")
 		}
 		ss["tlsSettings"] = ts
-		ss["sockopt"] = map[string]any{
-			"dialerProxy": "fragment",
-			"tcpNoDelay":  true,
-		}
+		sockopt["dialerProxy"] = "fragment"
+		ss["sockopt"] = sockopt
 	default:
 		ss["security"] = "none"
+		ss["sockopt"] = sockopt
 	}
 
 	switch netType {

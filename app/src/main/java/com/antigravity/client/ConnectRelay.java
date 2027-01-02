@@ -256,8 +256,11 @@ final class ConnectRelay {
     static Socket dialUpstream(Context ctx, String host, int port) throws IOException {
         String proxy = ProxySettings.get(ctx);
         boolean autoEnabled = AutoTunnelSettings.isEnabled(ctx);
+        boolean weakWifi = AutoTunnelSettings.isWeakWifiMode(ctx);
+        int maxAttempts = weakWifi ? 3 : 2;
+        int socksTimeoutMs = weakWifi ? 20000 : 15000;
         IOException last = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
             try {
                 if (!proxy.isEmpty()) {
                     return dialViaProxyUrl(proxy, host, port);
@@ -278,11 +281,11 @@ final class ConnectRelay {
                     try {
                         return NetTools.socks5Connect(
                                 "127.0.0.1", AutoTunnelSettings.SOCKS_PORT,
-                                null, null, host, port, 15000);
+                                null, null, host, port, socksTimeoutMs);
                     } catch (IOException tunnelErr) {
                         AutoTunnelClient.notifyFailureAsync();
-                        if (attempt == 0) {
-                            try { Thread.sleep(350); } catch (InterruptedException ignore) {}
+                        if (attempt + 1 < maxAttempts) {
+                            try { Thread.sleep(250L * (attempt + 1)); } catch (InterruptedException ignore) {}
                             AutoTunnelClient.invalidateCache();
                         }
                         throw tunnelErr;

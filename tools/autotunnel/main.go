@@ -19,6 +19,7 @@ func main() {
 	ctrlAddr := flag.String("ctrl", "127.0.0.1:45162", "local HTTP control API listen address")
 	cachePath := flag.String("cache", "", "path to autotunnel_cache.json")
 	relayURL := flag.String("relay", "", "optional project WSS/HTTPS relay URL")
+	weakWifi := flag.Bool("weak-wifi", true, "enable Weak Wi-Fi Boost (dual hot-standby + hedged dial + DNS cache)")
 	flag.Parse()
 
 	initAndroidDNS()
@@ -33,6 +34,7 @@ func main() {
 	defer cancel()
 
 	mgr := NewTunnelManager(*cachePath, *relayURL)
+	mgr.SetWeakWifi(*weakWifi)
 
 	socksLn, err := net.Listen("tcp", *socksAddr)
 	if err != nil {
@@ -71,9 +73,19 @@ func main() {
 		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": ok, "status": mgr.Status()})
 	})
+	mux.HandleFunc("/weakwifi", func(w http.ResponseWriter, r *http.Request) {
+		on := r.URL.Query().Get("on") != "0"
+		mgr.SetWeakWifi(on)
+		if on {
+			go mgr.warmStandby(ctx)
+		}
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "weakWifi": on, "status": mgr.Status()})
+	})
 	mux.HandleFunc("/reprobe", func(w http.ResponseWriter, r *http.Request) {
 		refreshAndroidDNS()
-		go mgr.Reprobe(ctx, false)
+		force := r.URL.Query().Get("force") == "1"
+		go mgr.Reprobe(ctx, force)
 		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
@@ -84,7 +96,7 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": ok, "status": mgr.Status()})
 	})
 	mux.HandleFunc("/fail", func(w http.ResponseWriter, r *http.Request) {
-		go mgr.Rotate(ctx, false)
+		go mgr.HandleTransportFail(ctx)
 		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
@@ -95,7 +107,7 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
-		log.Printf("[autotunnel] control API on http://%s", *ctrlAddr)
+		log.Printf("[autotunnel] control API on http://%s (weakWifi=%v)", *ctrlAddr, *weakWifi)
 		if err := ctrlSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Printf("[autotunnel] control server error: %v", err)
 		}

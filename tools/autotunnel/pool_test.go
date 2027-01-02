@@ -36,16 +36,46 @@ func TestTunnelManagerNodesAndPruning(t *testing.T) {
 	}
 }
 
-func TestEURegionPrioritySorting(t *testing.T) {
+func TestSortPoolSyncsActiveIndexAndNodesMatch(t *testing.T) {
 	m := NewTunnelManager("", "")
-	m.pool = []Node{
-		{Protocol: "vless", Host: "us.example.com", Port: 443, Country: "US", LatencyMs: 550},
-		{Protocol: "vless", Host: "de.example.com", Port: 443, Country: "DE", LatencyMs: 650},
-		{Protocol: "trojan", Host: "sg.example.com", Port: 443, Country: "SG", LatencyMs: 900},
-	}
+	us := Node{Protocol: "vless", Host: "us.example.com", Port: 443, Country: "US", LatencyMs: 900}
+	de := Node{Protocol: "vless", Host: "de.example.com", Port: 443, Country: "DE", LatencyMs: 400}
+	m.pool = []Node{us, de}
+	m.mode = "autopool"
+	m.activeNode = &us
+	m.poolIdx = 0
+
 	m.sortPoolLocked()
 	if m.pool[0].Country != "DE" {
 		t.Fatalf("expected EU node DE to rank first, got %s", m.pool[0].Country)
+	}
+	if m.poolIdx != 1 {
+		t.Fatalf("expected poolIdx to re-sync to 1 after sort, got %d", m.poolIdx)
+	}
+	nodes := m.Nodes()
+	if active0, _ := nodes[0]["active"].(bool); active0 {
+		t.Fatalf("DE at index 0 must not be marked active")
+	}
+	if active1, _ := nodes[1]["active"].(bool); !active1 {
+		t.Fatalf("US at index 1 must be marked active")
+	}
+}
+
+func TestInferCountryFromNameAndDNSCache(t *testing.T) {
+	if got := InferCountryFromName("🇩🇪 Frankfurt Reality"); got != "DE" {
+		t.Fatalf("expected DE, got %q", got)
+	}
+	if got := InferCountryFromName("Amsterdam-Fast-01"); got != "NL" {
+		t.Fatalf("expected NL, got %q", got)
+	}
+	if got := InferCountryFromName("unknown-node"); got != "" {
+		t.Fatalf("expected empty, got %q", got)
+	}
+
+	putDNSCache("cached.test.local", []string{"1.2.3.4"})
+	ips := resolveCachedIPv4(context.Background(), "cached.test.local")
+	if len(ips) != 1 || ips[0] != "1.2.3.4" {
+		t.Fatalf("expected cached IP 1.2.3.4, got %v", ips)
 	}
 }
 
@@ -80,7 +110,7 @@ func TestSmartSpeedUpgradeAndSubURL(t *testing.T) {
 	}
 }
 
-func TestBuildXrayJSONWithAntiDPIFragmentAndScoring(t *testing.T) {
+func TestBuildXrayJSONWithMuxKeepAliveAndFragment(t *testing.T) {
 	cases := []Node{
 		{Protocol: "vless", Host: "1.2.3.4", Port: 443, ID: "11111111-1111-1111-1111-111111111111",
 			Security: "reality", Network: "tcp", Flow: "xtls-rprx-vision", SNI: "www.google.com",
@@ -91,6 +121,8 @@ func TestBuildXrayJSONWithAntiDPIFragmentAndScoring(t *testing.T) {
 			Security: "tls", Network: "xhttp", Path: "/xhttp", SNI: "xhttp.example.com"},
 		{Protocol: "trojan", Host: "tr.example.com", Port: 443, ID: "secretpass",
 			Security: "tls", Network: "grpc", Service: "grpcSvc", SNI: "tr.example.com"},
+		{Protocol: "trojan", Host: "tr-ws.example.com", Port: 443, ID: "secretpass",
+			Security: "tls", Network: "ws", Path: "/tr", SNI: "tr-ws.example.com"},
 		{Protocol: "vmess", Host: "vm.example.com", Port: 443, ID: "11111111-1111-1111-1111-111111111111",
 			Method: "auto", Security: "tls", Network: "httpupgrade", Path: "/up", SNI: "vm.example.com"},
 		{Protocol: "shadowsocks", Host: "ss.example.com", Port: 8388, Method: "aes-256-gcm", ID: "pass123"},
@@ -103,9 +135,19 @@ func TestBuildXrayJSONWithAntiDPIFragmentAndScoring(t *testing.T) {
 		_ = inst.Close()
 	}
 
-	euReality := cases[0]
-	usPlain := Node{Protocol: "vless", Host: "us.example.com", Port: 443, Security: "tls", Network: "tcp", Name: "🇺🇸 USA"}
-	if euReality.Score() <= usPlain.Score() {
-		t.Fatalf("expected EU Reality+Vision score (%d) > US plain TLS score (%d)", euReality.Score(), usPlain.Score())
+	if canUseMux(cases[0]) {
+		t.Fatalf("Reality+Vision must not enable Mux")
+	}
+	if !canUseMux(cases[1]) {
+		t.Fatalf("VLESS+WS+TLS should enable Mux for weak Wi-Fi")
+	}
+	if canUseMux(cases[2]) {
+		t.Fatalf("XHTTP must not enable Mux")
+	}
+	if canUseMux(cases[3]) {
+		t.Fatalf("gRPC must not enable Mux")
+	}
+	if !canUseMux(cases[4]) {
+		t.Fatalf("Trojan+WS+TLS should enable Mux")
 	}
 }

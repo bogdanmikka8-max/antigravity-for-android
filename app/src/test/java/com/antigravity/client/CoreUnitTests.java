@@ -111,6 +111,7 @@ public class CoreUnitTests {
         int v210 = SettingsActivity.parseVersionNumber("v2.1");
         int v221 = SettingsActivity.parseVersionNumber("v2.2.1");
         int v230 = SettingsActivity.parseVersionNumber("v2.3");
+        int v250 = SettingsActivity.parseVersionNumber("v2.5");
         assertTrue(v100 < v101);
         assertTrue(v101 < v110);
         assertTrue(v110 < v130);
@@ -119,6 +120,7 @@ public class CoreUnitTests {
         assertTrue(v200 < v210);
         assertTrue(v210 < v221);
         assertTrue(v221 < v230);
+        assertTrue(v230 < v250);
         assertNotNull(AutoTunnelClient.shortBadge());
     }
 

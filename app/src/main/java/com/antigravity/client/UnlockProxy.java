@@ -181,7 +181,8 @@ final class UnlockProxy {
             try {
                 SSLSocket s = (SSLSocket) server.accept();
                 s.setTcpNoDelay(true);
-                s.setSoTimeout(120000);
+                s.setKeepAlive(true);
+                s.setSoTimeout(180000);
                 pool.execute(() -> handleSocket(s));
             } catch (Exception e) {
                 if (running) Log.w(TAG, "accept: " + e);
@@ -366,10 +367,11 @@ final class UnlockProxy {
         IOException transport = null;
         boolean sawSafetyBlock = false;
         boolean sawGeoBlock = false;
-        for (int attempt = 0; attempt <= RETRIES; attempt++) {
+        int retries = AutoTunnelSettings.isWeakWifiMode(ctx) ? RETRIES + 1 : RETRIES;
+        for (int attempt = 0; attempt <= retries; attempt++) {
             if (attempt > 0) {
-                try { Thread.sleep(700L * attempt); } catch (InterruptedException ignore) {}
-                Log.i(TAG, "retry " + attempt + "/" + RETRIES + " for " + req.path);
+                try { Thread.sleep(500L * attempt); } catch (InterruptedException ignore) {}
+                Log.i(TAG, "retry " + attempt + "/" + retries + " for " + req.path);
             }
             try {
                 return serveOnce(req);
@@ -379,7 +381,7 @@ final class UnlockProxy {
                 sawGeoBlock = true;
                 transport = e;
                 Log.w(TAG, "geo block, attempt " + (attempt + 1));
-                if (AutoTunnelSettings.isEnabled(ctx) && attempt < RETRIES) {
+                if (AutoTunnelSettings.isEnabled(ctx) && attempt < retries) {
                     AutoTunnelClient.rotateNode(true);
                 }
             } catch (SafetyBlockException e) {
@@ -390,7 +392,7 @@ final class UnlockProxy {
                 transport = e;
                 ConnectRelay.markDpiOrNetworkIssue(UPSTREAM_HOST);
                 Log.w(TAG, "upstream attempt " + (attempt + 1) + " failed: " + e);
-                if (AutoTunnelSettings.isEnabled(ctx) && attempt < RETRIES) {
+                if (AutoTunnelSettings.isEnabled(ctx) && attempt < retries) {
                     AutoTunnelClient.notifyFailureAsync();
                 }
             }

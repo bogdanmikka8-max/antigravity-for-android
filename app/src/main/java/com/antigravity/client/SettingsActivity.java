@@ -66,6 +66,7 @@ public class SettingsActivity extends AppCompatActivity {
     private SwitchCompat switchUnlock;
     private TextView unlockStatus;
     private SwitchCompat switchAutoTunnel;
+    private SwitchCompat switchWeakWifi;
     private TextView autoTunnelStatus;
     private android.widget.EditText proxyInput;
     private SwitchCompat switchScratch;
@@ -106,6 +107,7 @@ public class SettingsActivity extends AppCompatActivity {
         switchUnlock = findViewById(R.id.settings_switch_unlock);
         unlockStatus = findViewById(R.id.settings_unlock_status);
         switchAutoTunnel = findViewById(R.id.settings_switch_autotunnel);
+        switchWeakWifi = findViewById(R.id.settings_switch_weak_wifi);
         autoTunnelStatus = findViewById(R.id.settings_autotunnel_status);
         proxyInput = findViewById(R.id.settings_proxy_input);
         switchScratch = findViewById(R.id.settings_switch_scratch);
@@ -259,6 +261,13 @@ public class SettingsActivity extends AppCompatActivity {
                 CoreService.syncAutoTunnel(this);
                 refreshAutoTunnelStatusAsync();
             }, "settings-autotunnel-toggle").start();
+        });
+
+        switchWeakWifi.setChecked(AutoTunnelSettings.isWeakWifiMode(this));
+        switchWeakWifi.setOnCheckedChangeListener((btn, checked) -> {
+            AutoTunnelSettings.setWeakWifiMode(this, checked);
+            AutoTunnelClient.setWeakWifiModeAsync(checked);
+            autoTunnelStatus.postDelayed(this::refreshAutoTunnelStatusAsync, 600);
         });
 
         switchScratch.setChecked(ScratchRedirect.isEnabled(this));
@@ -462,7 +471,9 @@ public class SettingsActivity extends AppCompatActivity {
                     int ms = n != null ? n.optInt("latencyMs", 0) : 0;
                     boolean eu = n != null && n.optBoolean("eu", false);
                     boolean active = n != null && n.optBoolean("active", false);
-                    labels[i] = (eu ? "🇪🇺 " : "") + name + (ms > 0 ? " · " + ms + " мс" : "") + (active ? " ✓" : "");
+                    boolean standby = n != null && n.optBoolean("standby", false);
+                    labels[i] = (eu ? "🇪🇺 " : "") + name + (ms > 0 ? " · " + ms + " мс" : "")
+                            + (active ? " ✓" : (standby ? " ⚡ резерв" : ""));
                 }
                 new android.app.AlertDialog.Builder(this)
                         .setTitle("Выбор сервера")
