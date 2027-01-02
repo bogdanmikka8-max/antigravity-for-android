@@ -98,10 +98,10 @@ func shouldSmartUpgrade(activeLatencyMs int, best Node, activeKey string, sinceT
 	if sinceTraffic < 15*time.Second {
 		return false
 	}
-	if activeLatencyMs < 2000 || best.LatencyMs <= 0 || best.Key() == activeKey {
+	if activeLatencyMs < 1800 || best.LatencyMs <= 0 || best.Key() == activeKey {
 		return false
 	}
-	return best.LatencyMs <= 900 && best.LatencyMs*2 <= activeLatencyMs
+	return best.LatencyMs <= 1000 && best.LatencyMs*18 <= activeLatencyMs*10
 }
 
 type TunnelManager struct {
@@ -127,6 +127,7 @@ type TunnelManager struct {
 	watchdogFails  int
 	connectedSince time.Time
 	lastDirectFail time.Time
+	lastSlowHunt   time.Time
 	nodeFails      map[string]int
 	searching      bool
 }
@@ -247,6 +248,11 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 			m.latencyCount++
 			m.lastProbe = time.Now()
 			needTopUp := len(m.pool) < 5 && !m.searching
+			needSlowHunt := res.LatencyMs >= 1800 && !m.searching &&
+				(m.lastSlowHunt.IsZero() || time.Since(m.lastSlowHunt) >= 4*time.Minute)
+			if needSlowHunt {
+				m.lastSlowHunt = time.Now()
+			}
 			if len(m.pool) > 0 && m.activeNode != nil {
 				sinceT := time.Minute
 				if !m.lastTraffic.IsZero() {
@@ -266,6 +272,8 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 			}
 			if needTopUp {
 				go m.topUpPool(ctx)
+			} else if needSlowHunt {
+				go m.huntFasterEUNodes(ctx)
 			}
 		}
 	}
@@ -377,6 +385,7 @@ func (m *TunnelManager) Nodes() []map[string]any {
 			"index":     i,
 			"name":      n.DisplayName(),
 			"country":   n.Country,
+			"eu":        preferredEUCountries[strings.ToUpper(strings.TrimSpace(n.Country))],
 			"latencyMs": n.LatencyMs,
 			"active":    i == m.poolIdx && m.mode == "autopool",
 		})
@@ -564,6 +573,124 @@ func (m *TunnelManager) sortPoolLocked() {
 	sort.Slice(m.pool, func(i, j int) bool {
 		return effectiveLatencyMs(m.pool[i]) < effectiveLatencyMs(m.pool[j])
 	})
+}
+
+// huntFasterEUNodes actively scans fresh feed candidates when the current active
+// server is slow (>= 1800ms) so Smart Speed Upgrade can move to a fast EU node.
+func (m *TunnelManager) huntFasterEUNodes(ctx context.Context) {
+	m.mu.Lock()
+	if m.searching {
+		m.mu.Unlock()
+		return
+	}
+	m.searching = true
+	existing := make(map[string]bool, len(m.pool))
+	for _, n := range m.pool {
+		existing[n.Key()] = true
+	}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.searching = false
+		m.mu.Unlock()
+	}()
+
+	candidates := fetchCandidates(ctx, defaultFeeds, 180)
+	if len(candidates) == 0 {
+		return
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Score() > candidates[j].Score()
+	})
+	if len(candidates) > 45 {
+		candidates = candidates[:45]
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	results := make(chan Node, 6)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+
+	for _, c := range candidates {
+		if existing[c.Key()] {
+			continue
+		}
+		wg.Add(1)
+		go func(n Node) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-probeCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			tcpConn, tcpErr := (&net.Dialer{Timeout: 1800 * time.Millisecond}).DialContext(
+				probeCtx, "tcp", net.JoinHostPort(n.Host, fmt.Sprintf("%d", n.Port)))
+			if tcpErr != nil {
+				return
+			}
+			_ = tcpConn.Close()
+			inst, err := buildXrayInstance(n)
+			if err != nil {
+				return
+			}
+			if err := inst.Start(); err != nil {
+				_ = inst.Close()
+				return
+			}
+			dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+				dest, err := xnet.ParseDestination("tcp:" + addr)
+				if err != nil {
+					return nil, err
+				}
+				return xraycore.Dial(dctx, inst, dest)
+			}
+			tctx, tcancel := context.WithTimeout(probeCtx, 5*time.Second)
+			r := ProbeGoogleAI(tctx, dialFn)
+			tcancel()
+			_ = inst.Close()
+			if r.OK && r.LatencyMs > 0 && r.LatencyMs <= 1200 {
+				n.Country = r.Country
+				n.LatencyMs = r.LatencyMs
+				n.LastOKUnix = time.Now().Unix()
+				select {
+				case results <- n:
+				default:
+				}
+			}
+		}(c)
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var found []Node
+	for n := range results {
+		found = append(found, n)
+		if len(found) >= 4 {
+			cancel()
+			break
+		}
+	}
+	if len(found) == 0 {
+		return
+	}
+	m.mu.Lock()
+	for _, n := range found {
+		if !existing[n.Key()] {
+			existing[n.Key()] = true
+			m.pool = append(m.pool, n)
+		}
+	}
+	m.sortPoolLocked()
+	if len(m.pool) > 15 {
+		m.pool = m.pool[:15]
+	}
+	m.saveCacheLocked()
+	m.mu.Unlock()
+	log.Printf("[autotunnel] fast EU hunt added %d fast node(s) (best=%dms)", len(found), found[0].LatencyMs)
 }
 
 func (m *TunnelManager) Dial(ctx context.Context, network, addr string) (net.Conn, error) {

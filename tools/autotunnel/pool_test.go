@@ -57,8 +57,20 @@ func TestSmartSpeedUpgradeAndSubURL(t *testing.T) {
 	if !shouldSmartUpgrade(2400, fastEU, "other", 20*time.Second) {
 		t.Fatalf("expected smart upgrade from 2400ms to 520ms during idle pause")
 	}
+	if !shouldSmartUpgrade(1850, Node{Protocol: "vless", Host: "eu2.example.com", Port: 443, Country: "DE", LatencyMs: 850}, "other", 20*time.Second) {
+		t.Fatalf("expected smart upgrade from 1850ms to 850ms during idle pause")
+	}
 	if shouldSmartUpgrade(1100, fastEU, "other", 20*time.Second) {
 		t.Fatalf("must not upgrade when active node is already reasonably fast")
+	}
+	m := NewTunnelManager("", "")
+	m.pool = []Node{fastEU, {Protocol: "vless", Host: "sg.example.com", Port: 443, Country: "SG", LatencyMs: 1200}}
+	nodes := m.Nodes()
+	if eu, _ := nodes[0]["eu"].(bool); !eu {
+		t.Fatalf("expected NL node to have eu=true")
+	}
+	if eu, _ := nodes[1]["eu"].(bool); eu {
+		t.Fatalf("expected SG node to have eu=false")
 	}
 	if !isSubscriptionURL("https://example.com/sub/vless.txt") {
 		t.Fatalf("expected subscription URL to be detected")

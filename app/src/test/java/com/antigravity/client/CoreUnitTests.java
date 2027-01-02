@@ -109,13 +109,40 @@ public class CoreUnitTests {
         int v190 = SettingsActivity.parseVersionNumber("v1.9");
         int v200 = SettingsActivity.parseVersionNumber("v2.0");
         int v210 = SettingsActivity.parseVersionNumber("v2.1");
+        int v220 = SettingsActivity.parseVersionNumber("v2.2");
         assertTrue(v100 < v101);
         assertTrue(v101 < v110);
         assertTrue(v110 < v130);
         assertTrue(v130 < v190);
         assertTrue(v190 < v200);
         assertTrue(v200 < v210);
+        assertTrue(v210 < v220);
         assertNotNull(AutoTunnelClient.shortBadge());
+    }
+
+    @Test
+    public void manifestHasZeroSensitivePermissions() throws Exception {
+        java.io.File manifest = new java.io.File("src/main/AndroidManifest.xml");
+        if (!manifest.isFile()) {
+            manifest = new java.io.File("app/src/main/AndroidManifest.xml");
+        }
+        assertTrue("AndroidManifest.xml must exist", manifest.isFile());
+        String xml = new String(java.nio.file.Files.readAllBytes(manifest.toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        String[] forbidden = {
+                "MANAGE_EXTERNAL_STORAGE",
+                "READ_EXTERNAL_STORAGE",
+                "WRITE_EXTERNAL_STORAGE",
+                "READ_MEDIA_IMAGES",
+                "READ_MEDIA_VIDEO",
+                "READ_MEDIA_AUDIO",
+                "RECORD_AUDIO",
+                "REQUEST_INSTALL_PACKAGES",
+                "requestLegacyExternalStorage"
+        };
+        for (String perm : forbidden) {
+            assertFalse("Forbidden sensitive manifest entry found: " + perm, xml.contains(perm));
+        }
     }
 
     @Test

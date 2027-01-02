@@ -202,7 +202,7 @@
                         android:id="@+id/settings_switch_chat_backup"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Автосохранение чатов в Загрузки"
+                        android:text="Автосохранение чатов в папку (SAF)"
                         android:textColor="#F1F3F4"
                         android:textSize="14sp"
                         android:textStyle="bold" />
@@ -211,7 +211,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="2dp"
-                        android:text="Копирует историю диалогов в Download/Antigravity/chats_backup — чаты сохраняются даже при удалении или откате APK"
+                        android:text="Копирует диалоги в выбранную папку без доступа ко всем файлам — чаты сохраняются при удалении APK"
                         android:textColor="#8E9299"
                         android:textSize="12sp" />
 
@@ -220,9 +220,18 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="6dp"
-                        android:text="Download/Antigravity/chats_backup"
+                        android:text="Папка бэкапа не выбрана"
                         android:textColor="#A8C7FA"
                         android:textSize="12sp" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btn_pick_backup_folder"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Выбрать папку бэкапа"
+                        android:textColor="#8AB4F8" />
 
                     <LinearLayout
                         android:layout_width="match_parent"
@@ -277,37 +286,6 @@
                             android:layout_weight="1"
                             android:text="Импорт .zip" />
                     </LinearLayout>
-
-                    <View
-                        android:layout_width="match_parent"
-                        android:layout_height="1dp"
-                        android:layout_marginTop="14dp"
-                        android:layout_marginBottom="12dp"
-                        android:background="#2A2D35" />
-
-                    <androidx.appcompat.widget.SwitchCompat
-                        android:id="@+id/settings_switch_scratch"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="Рабочие файлы агента в Загрузки"
-                        android:textColor="#F1F3F4"
-                        android:textSize="14sp" />
-
-                    <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="Делает проекты агента видимыми в обычном файловом менеджере (Download/Antigravity/scratch)"
-                        android:textColor="#8E9299"
-                        android:textSize="12sp" />
-
-                    <TextView
-                        android:id="@+id/settings_scratch_status"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:textColor="#A8C7FA"
-                        android:textSize="11.5sp" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

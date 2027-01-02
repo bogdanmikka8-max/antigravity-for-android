@@ -107,6 +107,22 @@ jobs:
           echo "$OUT" | grep -q "Usage of"
           rm -rf "$TMPBIN"
 
+      - name: Verify zero sensitive permissions in AndroidManifest
+        run: |
+          python3 - app/src/main/AndroidManifest.xml <<'PY'
+          import sys
+          xml = open(sys.argv[1], "r", encoding="utf-8").read()
+          forbidden = [
+              "MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE",
+              "READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_MEDIA_AUDIO",
+              "RECORD_AUDIO", "CAMERA", "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION",
+              "REQUEST_INSTALL_PACKAGES", "requestLegacyExternalStorage",
+          ]
+          found = [f for f in forbidden if f in xml]
+          assert not found, f"Forbidden sensitive manifest entries: {found}"
+          print("OK: AndroidManifest.xml has 0 sensitive permissions")
+          PY
+
       - name: Run Android unit tests
         run: ./gradlew testDebugUnitTest --no-daemon
 
