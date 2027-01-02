@@ -284,22 +284,27 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Section 3: Power & Performance -->
+            <!-- Section 3: Power & Performance (collapsible) -->
             <TextView
-                android:layout_width="wrap_content"
+                android:id="@+id/header_section_power"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
                 android:layout_marginTop="18dp"
                 android:layout_marginBottom="8dp"
-                android:text="ПАМЯТЬ И БАТАРЕЯ"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:text="▸ ПАМЯТЬ И БАТАРЕЯ"
                 android:textColor="#8AB4F8"
-                android:textSize="11sp"
+                android:textSize="11.5sp"
                 android:textStyle="bold"
                 android:letterSpacing="0.08" />
 
             <com.google.android.material.card.MaterialCardView
+                android:id="@+id/content_section_power"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:visibility="gone"
                 app:cardBackgroundColor="#1B1D22"
                 app:cardCornerRadius="16dp"
                 app:strokeColor="#2A2D35"
@@ -438,22 +443,27 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Section 4: Remote Terminal & Storage -->
+            <!-- Section 4: Remote Terminal & Storage (collapsible) -->
             <TextView
-                android:layout_width="wrap_content"
+                android:id="@+id/header_section_terminal"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
                 android:layout_marginTop="18dp"
                 android:layout_marginBottom="8dp"
-                android:text="ТЕРМИНАЛ И ОЧИСТКА"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:text="▸ ТЕРМИНАЛ И ОЧИСТКА"
                 android:textColor="#8AB4F8"
-                android:textSize="11sp"
+                android:textSize="11.5sp"
                 android:textStyle="bold"
                 android:letterSpacing="0.08" />
 
             <com.google.android.material.card.MaterialCardView
+                android:id="@+id/content_section_terminal"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:visibility="gone"
                 app:cardBackgroundColor="#1B1D22"
                 app:cardCornerRadius="16dp"
                 app:strokeColor="#2A2D35"
@@ -679,22 +689,27 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Section 6: Account Compatibility -->
+            <!-- Section 6: Account Compatibility (collapsible) -->
             <TextView
-                android:layout_width="wrap_content"
+                android:id="@+id/header_section_compat"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
                 android:layout_marginTop="18dp"
                 android:layout_marginBottom="8dp"
-                android:text="СОВМЕСТИМОСТЬ АККАУНТА"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:text="▸ СОВМЕСТИМОСТЬ АККАУНТА"
                 android:textColor="#8AB4F8"
-                android:textSize="11sp"
+                android:textSize="11.5sp"
                 android:textStyle="bold"
                 android:letterSpacing="0.08" />
 
             <com.google.android.material.card.MaterialCardView
+                android:id="@+id/content_section_compat"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:visibility="gone"
                 app:cardBackgroundColor="#1B1D22"
                 app:cardCornerRadius="16dp"
                 app:strokeColor="#2A2D35"

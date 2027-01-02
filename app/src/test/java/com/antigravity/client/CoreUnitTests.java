@@ -106,10 +106,13 @@ public class CoreUnitTests {
         int v101 = SettingsActivity.parseVersionNumber("v1.0.1");
         int v110 = SettingsActivity.parseVersionNumber("v1.1");
         int v130 = SettingsActivity.parseVersionNumber("v1.3");
+        int v190 = SettingsActivity.parseVersionNumber("v1.9");
         int v200 = SettingsActivity.parseVersionNumber("v2.0");
         assertTrue(v100 < v101);
         assertTrue(v101 < v110);
         assertTrue(v110 < v130);
-        assertTrue(v130 < v200);
+        assertTrue(v130 < v190);
+        assertTrue(v190 < v200);
+        assertNotNull(AutoTunnelClient.shortBadge());
     }
 }

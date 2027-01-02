@@ -141,6 +141,9 @@ public class SettingsActivity extends AppCompatActivity {
         proxyInput.setText(ProxySettings.get(this));
 
         setupSwitches();
+        setupCollapsible(R.id.header_section_power, R.id.content_section_power, "ПАМЯТЬ И БАТАРЕЯ");
+        setupCollapsible(R.id.header_section_terminal, R.id.content_section_terminal, "ТЕРМИНАЛ И ОЧИСТКА");
+        setupCollapsible(R.id.header_section_compat, R.id.content_section_compat, "СОВМЕСТИМОСТЬ АККАУНТА");
         batteryBtn.setOnClickListener(v -> requestBatteryExemption());
 
         findViewById(R.id.btn_clean_cache).setOnClickListener(v -> cleanCaches());
@@ -282,6 +285,17 @@ public class SettingsActivity extends AppCompatActivity {
         switchBoot.setChecked(BootSettings.isEnabled(this));
         switchBoot.setOnCheckedChangeListener((btn, checked) ->
                 BootSettings.setEnabled(this, checked));
+    }
+
+    private void setupCollapsible(int headerId, int contentId, String title) {
+        TextView header = findViewById(headerId);
+        android.view.View content = findViewById(contentId);
+        if (header == null || content == null) return;
+        header.setOnClickListener(v -> {
+            boolean show = content.getVisibility() != android.view.View.VISIBLE;
+            content.setVisibility(show ? android.view.View.VISIBLE : android.view.View.GONE);
+            header.setText((show ? "▾ " : "▸ ") + title);
+        });
     }
 
     private void refreshAll() {

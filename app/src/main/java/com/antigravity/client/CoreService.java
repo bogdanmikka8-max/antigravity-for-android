@@ -505,7 +505,7 @@ public class CoreService extends Service {
         // change our lightweight tools (pkg/webdesk/curl/agutil) finish in ~1-2s
         // instead of re-decompressing the 246 MB engine.gzip every time.
         String wantEngine = "2.43.1-patchelf2";
-        String want = "2.43.1-v1.9";
+        String want = "2.43.1-v2.0";
 
         String curInstalled = readString(marker);
         boolean hasCore = coreFile.isFile() && coreFile.length() > 100_000_000L;
@@ -1124,10 +1124,14 @@ public class CoreService extends Service {
                 ? new Notification.Builder(this, "core")
                 : new Notification.Builder(this);
         // read the in-memory Supervisor state rather than probing ports on the main thread.
+        String netBadge = AutoTunnelClient.shortBadge();
+        String baseReady = netBadge.isEmpty()
+                ? "Работает в фоне • готов к задачам"
+                : "Готов • " + netBadge;
         String text = agentBusy
                 ? "Агент отвечает…"
                 : (isRunning() || "running".equals(Supervisor.comp("engine").state)
-                        ? "Работает в фоне • готов к задачам"
+                        ? baseReady
                         : "Запуск движка…");
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
                 | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);

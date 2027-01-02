@@ -85,6 +85,7 @@ type TunnelManager struct {
 	watchdogFails int
 	connectedSince time.Time
 	lastDirectFail time.Time
+	nodeFails      map[string]int
 	searching      bool
 }
 
@@ -94,6 +95,7 @@ func NewTunnelManager(cachePath, relayURL string) *TunnelManager {
 		relayURL:  relayURL,
 		mode:      "probing",
 		detail:    "проверка прямого доступа к Google AI…",
+		nodeFails: make(map[string]int),
 	}
 	m.loadCache()
 	return m
@@ -179,6 +181,9 @@ func (m *TunnelManager) healthLoop(ctx context.Context) {
 				log.Printf("[autotunnel] watchdog: %d consecutive failures (%s), rotating…", fails, res.Error)
 				m.mu.Lock()
 				m.watchdogFails = 0
+				if m.activeNode != nil {
+					m.recordNodeFailLocked(m.activeNode.Key())
+				}
 				m.mu.Unlock()
 				m.Rotate(ctx, true)
 			} else {
@@ -301,7 +306,7 @@ func (m *TunnelManager) Nodes() []map[string]any {
 	return out
 }
 
-// SelectNode switches immediately to pool[idx] if healthy.
+// SelectNode switches immediately to pool[idx] if healthy and pins it to index 0.
 func (m *TunnelManager) SelectNode(ctx context.Context, idx int) bool {
 	m.mu.RLock()
 	if idx < 0 || idx >= len(m.pool) {
@@ -312,12 +317,54 @@ func (m *TunnelManager) SelectNode(ctx context.Context, idx int) bool {
 	m.mu.RUnlock()
 	if m.tryActivateNode(ctx, cand) {
 		m.mu.Lock()
-		m.poolIdx = idx
+		for i := range m.pool {
+			if m.pool[i].Key() == cand.Key() {
+				if i > 0 {
+					pinned := m.pool[i]
+					copy(m.pool[1:i+1], m.pool[0:i])
+					m.pool[0] = pinned
+				}
+				m.poolIdx = 0
+				break
+			}
+		}
 		m.watchdogFails = 0
+		m.saveCacheLocked()
 		m.mu.Unlock()
 		return true
 	}
 	return false
+}
+
+// recordNodeFailLocked increments a node's failure streak and prunes it after 3 consecutive fails.
+func (m *TunnelManager) recordNodeFailLocked(key string) bool {
+	if key == "" {
+		return false
+	}
+	if m.nodeFails == nil {
+		m.nodeFails = make(map[string]int)
+	}
+	m.nodeFails[key]++
+	if m.nodeFails[key] < 3 {
+		return false
+	}
+	delete(m.nodeFails, key)
+	pruned := false
+	for i := range m.pool {
+		if m.pool[i].Key() == key {
+			m.pool = append(m.pool[:i], m.pool[i+1:]...)
+			if m.poolIdx >= len(m.pool) && len(m.pool) > 0 {
+				m.poolIdx = 0
+			}
+			pruned = true
+			break
+		}
+	}
+	if pruned {
+		m.saveCacheLocked()
+		log.Printf("[autotunnel] pruned dead node %s (poolSize=%d)", key, len(m.pool))
+	}
+	return pruned
 }
 
 // topUpPool silently searches for backup servers when poolSize < 5 without
@@ -501,6 +548,8 @@ func (m *TunnelManager) saveCacheLocked() {
 	}
 }
 
+// activateFromCache probes up to the top 3 cached nodes in parallel (Happy Eyeballs)
+// and activates the fastest responder first, falling back sequentially to the rest.
 func (m *TunnelManager) activateFromCache(ctx context.Context) bool {
 	m.mu.RLock()
 	snapshot := append([]Node(nil), m.pool...)
@@ -508,12 +557,62 @@ func (m *TunnelManager) activateFromCache(ctx context.Context) bool {
 	if len(snapshot) == 0 {
 		return false
 	}
-	m.setState("searching", false, "подключение к быстрому узлу из кэша…")
-	for i, n := range snapshot {
-		if m.tryActivateNode(ctx, n) {
-			m.mu.Lock()
-			m.poolIdx = i
-			m.mu.Unlock()
+	m.setState("searching", false, "быстрый старт из кэша…")
+	topN := len(snapshot)
+	if topN > 3 {
+		topN = 3
+	}
+	type probeWin struct {
+		idx int
+		n   Node
+	}
+	ch := make(chan probeWin, topN)
+	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < topN; i++ {
+		wg.Add(1)
+		go func(idx int, cand Node) {
+			defer wg.Done()
+			inst, err := buildXrayInstance(cand)
+			if err != nil {
+				return
+			}
+			if err := inst.Start(); err != nil {
+				_ = inst.Close()
+				return
+			}
+			dialFn := func(dctx context.Context, network, addr string) (net.Conn, error) {
+				dest, err := xnet.ParseDestination("tcp:" + addr)
+				if err != nil {
+					return nil, err
+				}
+				return xraycore.Dial(dctx, inst, dest)
+			}
+			res := ProbeGoogleAI(pctx, dialFn)
+			_ = inst.Close()
+			if res.OK {
+				cand.Country = res.Country
+				cand.LatencyMs = res.LatencyMs
+				select {
+				case ch <- probeWin{idx: idx, n: cand}:
+				default:
+				}
+			}
+		}(i, snapshot[i])
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+	for win := range ch {
+		cancel()
+		if m.tryActivateNode(ctx, win.n) {
+			return true
+		}
+	}
+	for i := topN; i < len(snapshot); i++ {
+		if m.tryActivateNode(ctx, snapshot[i]) {
 			return true
 		}
 	}

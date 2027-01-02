@@ -26,6 +26,9 @@ final class AutoTunnelClient {
     private static volatile JSONObject cachedStatus;
     private static volatile boolean bypassActive;
     private static volatile boolean searching;
+    private static volatile String cachedMode = "";
+    private static volatile String cachedCountry = "";
+    private static volatile int cachedLatencyMs = 0;
     private static volatile long lastFailNotifyMs;
 
     private AutoTunnelClient() {}
@@ -135,6 +138,9 @@ final class AutoTunnelClient {
                 lastFetchMs = System.currentTimeMillis();
                 String mode = obj.optString("mode", "direct");
                 boolean ready = obj.optBoolean("ready", false);
+                cachedMode = mode;
+                cachedCountry = obj.optString("country", "");
+                cachedLatencyMs = obj.optInt("latencyMs", 0);
                 bypassActive = ready && ("autopool".equals(mode) || "relay".equals(mode));
                 searching = !ready && ("probing".equals(mode) || "searching".equals(mode));
                 return obj;
@@ -147,6 +153,21 @@ final class AutoTunnelClient {
         }
         lastFetchMs = System.currentTimeMillis();
         return null;
+    }
+
+    /** Non-blocking short network badge for notification & settings header. */
+    static String shortBadge() {
+        if (bypassActive) {
+            if (!cachedCountry.isEmpty()) {
+                return cachedLatencyMs > 0
+                        ? "обход " + cachedCountry + " · " + cachedLatencyMs + " мс"
+                        : "обход " + cachedCountry;
+            }
+            return "авто-обход";
+        }
+        if ("direct".equals(cachedMode)) return "напрямую";
+        if (searching) return "подбор узла…";
+        return "";
     }
 
     /** Human-readable Russian status line for SettingsActivity. */
