@@ -8,8 +8,8 @@ import (
 func TestTunnelManagerNodesAndPruning(t *testing.T) {
 	m := NewTunnelManager("", "")
 	m.pool = []Node{
-		{Proto: "vless", Host: "a.example.com", Port: 443, Country: "DE", LatencyMs: 420},
-		{Proto: "trojan", Host: "b.example.com", Port: 443, Country: "NL", LatencyMs: 850},
+		{Protocol: "vless", Host: "a.example.com", Port: 443, Country: "DE", LatencyMs: 420},
+		{Protocol: "trojan", Host: "b.example.com", Port: 443, Country: "NL", LatencyMs: 850},
 	}
 
 	nodes := m.Nodes()
