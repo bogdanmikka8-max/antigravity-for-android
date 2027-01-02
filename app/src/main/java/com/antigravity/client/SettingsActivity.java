@@ -68,6 +68,8 @@ public class SettingsActivity extends AppCompatActivity {
     private SwitchCompat switchAutoTunnel;
     private TextView autoTunnelStatus;
     private android.widget.EditText proxyInput;
+    private SwitchCompat switchScratch;
+    private TextView scratchStatus;
     private SwitchCompat switchBoot;
     private TextView batteryStatus;
     private MaterialButton batteryBtn;
@@ -81,8 +83,6 @@ public class SettingsActivity extends AppCompatActivity {
     private volatile String latestApkUrl = null;
     private volatile String latestShaUrl = null;
     private androidx.activity.result.ActivityResultLauncher<String[]> zipImportPicker;
-    private androidx.activity.result.ActivityResultLauncher<Uri> backupFolderPicker;
-    private androidx.activity.result.ActivityResultLauncher<String[]> apkFilePicker;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -108,6 +108,8 @@ public class SettingsActivity extends AppCompatActivity {
         switchAutoTunnel = findViewById(R.id.settings_switch_autotunnel);
         autoTunnelStatus = findViewById(R.id.settings_autotunnel_status);
         proxyInput = findViewById(R.id.settings_proxy_input);
+        switchScratch = findViewById(R.id.settings_switch_scratch);
+        scratchStatus = findViewById(R.id.settings_scratch_status);
         switchBoot = findViewById(R.id.settings_switch_boot);
         batteryStatus = findViewById(R.id.settings_battery_status);
         batteryBtn = findViewById(R.id.btn_battery_opt);
@@ -130,26 +132,6 @@ public class SettingsActivity extends AppCompatActivity {
         findViewById(R.id.btn_open_webdesk).setOnClickListener(v -> openWebdesk());
         findViewById(R.id.btn_copy_webdesk).setOnClickListener(v -> copyWebdeskUrl());
 
-        backupFolderPicker = registerForActivityResult(
-                new androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
-                uri -> {
-                    if (uri == null) return;
-                    try {
-                        getContentResolver().takePersistableUriPermission(uri,
-                                Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                        ChatPersistence.setBackupTreeUri(this, uri);
-                        ChatPersistence.startPeriodicBackup(this);
-                        ChatPersistence.backupAsync(this);
-                        Toast.makeText(this, "Папка бэкапа выбрана, сохраняю чаты…", Toast.LENGTH_SHORT).show();
-                        refreshChatBackupStatus();
-                    } catch (Exception e) {
-                        Toast.makeText(this, "Не удалось сохранить доступ: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                    }
-                });
-        apkFilePicker = registerForActivityResult(
-                new androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
-                uri -> { if (uri != null) installApkFromUri(uri); });
-        findViewById(R.id.btn_pick_backup_folder).setOnClickListener(v -> backupFolderPicker.launch(null));
         findViewById(R.id.btn_backup_chats_now).setOnClickListener(v -> backupChatsNow());
         findViewById(R.id.btn_restore_chats_now).setOnClickListener(v -> restoreChatsNow());
         findViewById(R.id.btn_export_chats_zip).setOnClickListener(v -> exportChatsZipNow());
@@ -206,8 +188,8 @@ public class SettingsActivity extends AppCompatActivity {
         switchChatBackup.setChecked(ChatPersistence.isEnabled(this));
         switchChatBackup.setOnCheckedChangeListener((btn, checked) -> {
             ChatPersistence.setEnabled(this, checked);
-            if (checked && !ChatPersistence.hasBackupFolder(this)) {
-                backupFolderPicker.launch(null);
+            if (checked && !ScratchRedirect.hasAccess(this)) {
+                requestAllFilesAccess();
             } else if (checked) {
                 ChatPersistence.startPeriodicBackup(this);
                 ChatPersistence.backupAsync(this);
@@ -279,6 +261,36 @@ public class SettingsActivity extends AppCompatActivity {
             }, "settings-autotunnel-toggle").start();
         });
 
+        switchScratch.setChecked(ScratchRedirect.isEnabled(this));
+        switchScratch.setOnCheckedChangeListener((btn, checked) -> {
+            ScratchRedirect.setEnabled(this, checked);
+            if (checked && !ScratchRedirect.hasAccess(this)) {
+                requestAllFilesAccess();
+                refreshScratchStatus();
+                return;
+            }
+            Toast.makeText(this,
+                    checked ? "Переношу файлы и перезапускаю движок…"
+                            : "Возвращаю файлы в закрытую папку…",
+                    Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                stopService(new Intent(this, CoreService.class));
+                try { Thread.sleep(1200); } catch (InterruptedException ignore) {}
+                String err = ScratchRedirect.apply(this);
+                runOnUiThread(() -> {
+                    if (err != null && err.startsWith("no-access")) {
+                        requestAllFilesAccess();
+                    } else if (err != null && !err.startsWith("ok")) {
+                        Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+                    }
+                    Intent svc = new Intent(this, CoreService.class);
+                    if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
+                    else startService(svc);
+                    refreshAll();
+                });
+            }, "settings-scratch").start();
+        });
+
         switchBoot.setChecked(BootSettings.isEnabled(this));
         switchBoot.setOnCheckedChangeListener((btn, checked) ->
                 BootSettings.setEnabled(this, checked));
@@ -335,6 +347,7 @@ public class SettingsActivity extends AppCompatActivity {
         unlockStatus.setText(UnlockProxySettings.isEnabled(this)
                 ? UnlockProxy.status() : "выключен");
         refreshChatBackupStatus();
+        refreshScratchStatus();
         refreshBatteryStatus();
         refreshAutoTunnelStatusAsync();
         refreshStorageAsync();
@@ -573,15 +586,26 @@ public class SettingsActivity extends AppCompatActivity {
         }
     }
 
+    private void refreshScratchStatus() {
+        boolean enabled = ScratchRedirect.isEnabled(this);
+        if (!enabled) {
+            scratchStatus.setText("выключено — файлы в закрытой папке приложения");
+        } else if (!ScratchRedirect.hasAccess(this)) {
+            scratchStatus.setText("нет доступа к памяти — выдайте разрешение");
+        } else {
+            scratchStatus.setText("файлы в Download/Antigravity/scratch");
+        }
+    }
+
     private void refreshChatBackupStatus() {
         if (chatBackupStatus == null) return;
         chatBackupStatus.setText(ChatPersistence.statusSummary(this));
     }
 
     private void backupChatsNow() {
-        if (!ChatPersistence.hasBackupFolder(this)) {
-            Toast.makeText(this, "Выберите папку для бэкапа чатов", Toast.LENGTH_SHORT).show();
-            backupFolderPicker.launch(null);
+        if (!ScratchRedirect.hasAccess(this)) {
+            requestAllFilesAccess();
+            refreshChatBackupStatus();
             return;
         }
         Toast.makeText(this, "Сохраняю чаты…", Toast.LENGTH_SHORT).show();
@@ -589,7 +613,7 @@ public class SettingsActivity extends AppCompatActivity {
             String res = ChatPersistence.backupNow(this);
             runOnUiThread(() -> {
                 Toast.makeText(this,
-                        res.startsWith("ok") ? "Чаты сохранены в выбранную папку"
+                        res.startsWith("ok") ? "Чаты сохранены в Download/Antigravity/chats_backup"
                                 : "Резервная копия: " + res,
                         Toast.LENGTH_SHORT).show();
                 refreshChatBackupStatus();
@@ -598,14 +622,14 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void restoreChatsNow() {
-        if (!ChatPersistence.hasBackupFolder(this)) {
-            Toast.makeText(this, "Выберите папку с бэкапом чатов", Toast.LENGTH_SHORT).show();
-            backupFolderPicker.launch(null);
+        if (!ScratchRedirect.hasAccess(this)) {
+            requestAllFilesAccess();
+            refreshChatBackupStatus();
             return;
         }
         new android.app.AlertDialog.Builder(this)
                 .setTitle("Восстановить чаты?")
-                .setMessage("Чаты будут восстановлены из выбранной папки бэкапа, а движок перезапустится.")
+                .setMessage("Чаты будут восстановлены из Download/Antigravity/chats_backup, а движок перезапустится.")
                 .setPositiveButton("Восстановить", (d, w) -> {
                     Toast.makeText(this, "Восстанавливаю чаты…", Toast.LENGTH_SHORT).show();
                     new Thread(() -> {
@@ -629,12 +653,16 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void exportChatsZipNow() {
+        if (!ScratchRedirect.hasAccess(this)) {
+            requestAllFilesAccess();
+            return;
+        }
         Toast.makeText(this, "Создаю архив чатов…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {
-                String path = ChatPersistence.exportChatsToDownloadsZip(this);
+                File zip = ChatPersistence.exportChatsToZip(this);
                 runOnUiThread(() -> Toast.makeText(this,
-                        "Сохранено: " + path,
+                        "Сохранено: Download/Antigravity/" + zip.getName(),
                         Toast.LENGTH_LONG).show());
             } catch (Exception e) {
                 runOnUiThread(() -> Toast.makeText(this,
@@ -756,7 +784,11 @@ public class SettingsActivity extends AppCompatActivity {
             try {
                 Proxy relayProxy = new Proxy(Proxy.Type.HTTP,
                         new InetSocketAddress("127.0.0.1", CoreService.RELAY_UI_PORT));
-                File dir = new File(getCacheDir(), "update");
+                File dir = ScratchRedirect.hasAccess(this)
+                        ? android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS)
+                        : new File(getCacheDir(), "update");
+                if (dir == null) dir = new File(getCacheDir(), "update");
                 //noinspection ResultOfMethodCallIgnored
                 dir.mkdirs();
                 File apk = new File(dir, "Antigravity.apk");
@@ -806,20 +838,35 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private void installFromDownloads() {
-        apkFilePicker.launch(new String[]{"application/vnd.android.package-archive", "application/octet-stream"});
-    }
-
-    private void installApkFromUri(Uri uri) {
-        updateStatus.setText("Подготавливаю APK к установке…");
+        File dlDir = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS);
+        File newest = null;
+        File[] files = dlDir != null ? dlDir.listFiles() : null;
+        if (files != null) {
+            for (File f : files) {
+                String n = f.getName().toLowerCase();
+                if (f.isFile() && n.startsWith("antigravity") && n.endsWith(".apk")) {
+                    if (newest == null || f.lastModified() > newest.lastModified()) {
+                        newest = f;
+                    }
+                }
+            }
+        }
+        if (newest == null) {
+            Toast.makeText(this, "В папке Download не найден Antigravity.apk",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        final File src = newest;
+        updateStatus.setText("Подготавливаю установку: " + src.getName());
         new Thread(() -> {
             try {
                 File dir = new File(getCacheDir(), "update");
                 //noinspection ResultOfMethodCallIgnored
                 dir.mkdirs();
                 File dst = new File(dir, "Antigravity.apk");
-                try (InputStream in = getContentResolver().openInputStream(uri);
+                try (FileInputStream in = new FileInputStream(src);
                      java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
-                    if (in == null) throw new IllegalStateException("Не удалось открыть APK");
                     byte[] buf = new byte[65536];
                     int n;
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
@@ -1006,6 +1053,18 @@ public class SettingsActivity extends AppCompatActivity {
             while ((line = br.readLine()) != null) sb.append(line).append('\n');
         }
         return sb.toString();
+    }
+
+    private void requestAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(new Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            }
+        }
     }
 
     private void openUrl(String url) {

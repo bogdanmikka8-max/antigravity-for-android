@@ -126,6 +126,7 @@ public class MainActivity extends AppCompatActivity implements CoreService.Liste
         setupFileFlows();
         applyWebViewProxy(); // WebView traffic follows the user proxy (no-VPN mode)
         requestNotificationPermissionIfNeeded();
+        requestStoragePermissionsIfNeeded();
 
         if (UiPrefs.isHostMode(this)) {
             enterHostMode();
@@ -181,12 +182,33 @@ public class MainActivity extends AppCompatActivity implements CoreService.Liste
 
     }
 
-    /** Runtime notification permission on Android 13+ (zero storage permissions needed). */
+    /** Runtime notification permission on Android 13+ (media picker uses SAF without permissions). */
     private void requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT < 33) return;
         if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             mediaPermLauncher.launch(new String[]{android.Manifest.permission.POST_NOTIFICATIONS});
+        }
+    }
+
+    /**
+     * Legacy storage access (API <= 29): runtime grant so the agent's
+     * shell can cd into /storage/emulated/0 without "Permission denied".
+     */
+    private void requestStoragePermissionsIfNeeded() {
+        java.util.List<String> want = new java.util.ArrayList<>();
+        if (Build.VERSION.SDK_INT <= 32
+                && checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                        != PackageManager.PERMISSION_GRANTED) {
+            want.add(android.Manifest.permission.READ_EXTERNAL_STORAGE);
+        }
+        if (Build.VERSION.SDK_INT <= 29
+                && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        != PackageManager.PERMISSION_GRANTED) {
+            want.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        }
+        if (!want.isEmpty()) {
+            mediaPermLauncher.launch(want.toArray(new String[0]));
         }
     }
 

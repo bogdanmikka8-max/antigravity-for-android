@@ -517,7 +517,7 @@ public class CoreService extends Service {
         // change our lightweight tools (pkg/webdesk/curl/agutil) finish in ~1-2s
         // instead of re-decompressing the 246 MB engine.gzip every time.
         String wantEngine = "2.43.1-patchelf2";
-        String want = "2.43.1-v2.2";
+        String want = "2.43.1-v2.2.1";
 
         String curInstalled = readString(marker);
         boolean hasCore = coreFile.isFile() && coreFile.length() > 100_000_000L;

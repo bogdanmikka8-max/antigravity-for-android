@@ -1,21 +1,14 @@
 package com.antigravity.client;
 
-import android.content.ContentValues;
 import android.content.Context;
-import android.net.Uri;
-import android.os.Build;
 import android.os.Environment;
-import android.provider.MediaStore;
 import android.util.Log;
-
-import androidx.documentfile.provider.DocumentFile;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -25,20 +18,19 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 /**
- * Persists Antigravity chat history and artifacts with ZERO storage permissions:
- * - Automatic / manual incremental backup via Android SAF (ACTION_OPEN_DOCUMENT_TREE
- *   + DocumentFile) into a user-selected folder (survives uninstall & reinstall).
- * - Portable .zip export via MediaStore.Downloads (API 29+) or SAF folder.
- * - Verified .zip import via SAF OpenDocument with SQLite header & Zip-Slip checks.
+ * Persists Antigravity chat history and artifacts in public storage
+ * (/storage/emulated/0/Download/Antigravity/chats_backup) so chats survive
+ * app uninstall and reinstall (e.g. rolling back or upgrading versions).
+ *
+ * Uses incremental copy instead of symlinking SQLite onto FUSE/sdcardfs,
+ * avoiding WAL/mmap I/O errors while keeping backups fast and safe.
  */
 public final class ChatPersistence {
 
     private static final String TAG = "ChatPersistence";
     private static final String PREFS = "chat_persistence";
     private static final String KEY_ENABLED = "enabled";
-    private static final String KEY_TREE_URI = "backup_tree_uri";
     private static final String APP_DATA_NAME = "antigravity-app";
-    private static final String BACKUP_SUBDIR = "chats_backup";
     private static final Object LOCK = new Object();
 
     private static final String[] SYNC_DIRS = {
@@ -58,6 +50,14 @@ public final class ChatPersistence {
 
     private ChatPersistence() {}
 
+    /** /storage/emulated/0/Download/Antigravity/chats_backup */
+    public static File backupDir() {
+        return new File(new File(
+                Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS),
+                "Antigravity"), "chats_backup");
+    }
+
     /** filesDir/.gemini/antigravity-app */
     static File appDataDir(Context ctx) {
         return new File(new File(ctx.getFilesDir(), ".gemini"), APP_DATA_NAME);
@@ -73,84 +73,75 @@ public final class ChatPersistence {
                 .edit().putBoolean(KEY_ENABLED, value).apply();
     }
 
-    static Uri getBackupTreeUri(Context ctx) {
-        String s = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_TREE_URI, "");
-        return (s == null || s.isEmpty()) ? null : Uri.parse(s);
-    }
-
-    static void setBackupTreeUri(Context ctx, Uri uri) {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putString(KEY_TREE_URI, uri == null ? "" : uri.toString()).apply();
-    }
-
-    static boolean hasBackupFolder(Context ctx) {
-        Uri uri = getBackupTreeUri(ctx);
-        if (uri == null) return false;
-        try {
-            DocumentFile root = DocumentFile.fromTreeUri(ctx, uri);
-            return root != null && root.exists() && root.isDirectory() && root.canWrite();
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
     static String statusSummary(Context ctx) {
         if (!isEnabled(ctx)) {
             return "Автосохранение выключено";
         }
-        if (!hasBackupFolder(ctx)) {
-            return "Папка не выбрана — нажмите «Выбрать папку» (0 лишних разрешений)";
+        if (!ScratchRedirect.hasAccess(ctx)) {
+            return "Нет доступа к памяти — выдайте разрешение в настройках";
         }
-        try {
-            DocumentFile root = DocumentFile.fromTreeUri(ctx, getBackupTreeUri(ctx));
-            DocumentFile backup = root != null ? root.findFile(BACKUP_SUBDIR) : null;
-            DocumentFile conv = backup != null ? backup.findFile("conversations") : null;
-            int count = 0;
-            long newest = 0L;
-            if (conv != null && conv.isDirectory()) {
-                for (DocumentFile f : conv.listFiles()) {
+        File backup = backupDir();
+        File conv = new File(backup, "conversations");
+        int count = 0;
+        long newest = 0L;
+        if (conv.isDirectory()) {
+            File[] files = conv.listFiles();
+            if (files != null) {
+                for (File f : files) {
                     if (!f.isFile()) continue;
                     String n = f.getName();
-                    if (n == null || n.endsWith("-wal") || n.endsWith("-shm") || n.endsWith(".tmp")) continue;
+                    if (n.endsWith("-wal") || n.endsWith("-shm") || n.endsWith(".tmp")) continue;
                     count++;
                     if (f.lastModified() > newest) newest = f.lastModified();
                 }
             }
-            String folderName = root != null && root.getName() != null ? root.getName() : "SAF";
-            String timeStr = newest > 0
-                    ? new java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-                            .format(new java.util.Date(newest))
-                    : "—";
-            return "Активно (" + folderName + ") · чатов: " + count + " · " + timeStr;
-        } catch (Exception e) {
-            return "Активно (SAF)";
         }
+        long bytes = dirSize(backup);
+        String sizeStr = bytes < 1024 * 1024
+                ? String.format(java.util.Locale.US, "%.0f КБ", bytes / 1024.0)
+                : String.format(java.util.Locale.US, "%.1f МБ", bytes / (1024.0 * 1024.0));
+        String timeStr = newest > 0
+                ? new java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                        .format(new java.util.Date(newest))
+                : "—";
+        return "Активно · чатов: " + count + " · " + sizeStr + " · " + timeStr
+                + "\nDownload/Antigravity/chats_backup";
     }
 
-    /** Restores chats from selected SAF backup folder if local conversations are empty. */
+    private static long dirSize(File f) {
+        if (f == null || !f.exists()) return 0L;
+        if (f.isFile()) return f.length();
+        long sum = 0L;
+        File[] list = f.listFiles();
+        if (list != null) {
+            for (File c : list) sum += dirSize(c);
+        }
+        return sum;
+    }
+
+    /**
+     * Restores chats from public backup into private app data if local
+     * conversations are empty (fresh install after uninstall).
+     * MUST be called before the engine starts.
+     */
     static String restoreIfNeeded(Context ctx) {
         if (!isEnabled(ctx)) return "disabled";
         return restoreInternal(ctx, false);
     }
 
-    /** Force-restores chats from selected SAF backup folder. */
+    /** Force-restores chats from public backup (triggered manually from Settings). */
     static String forceRestore(Context ctx) {
         return restoreInternal(ctx, true);
     }
 
     private static String restoreInternal(Context ctx, boolean overwrite) {
         synchronized (LOCK) {
-            if (!hasBackupFolder(ctx)) {
-                return "no-folder";
+            if (!ScratchRedirect.hasAccess(ctx)) {
+                return "no-access";
             }
-            DocumentFile root = DocumentFile.fromTreeUri(ctx, getBackupTreeUri(ctx));
-            DocumentFile backup = root != null ? root.findFile(BACKUP_SUBDIR) : null;
-            if (backup == null || !backup.isDirectory()) {
-                return "no-backup";
-            }
-            DocumentFile backupConv = backup.findFile("conversations");
-            if (backupConv == null || !backupConv.isDirectory() || backupConv.listFiles().length == 0) {
+            File backup = backupDir();
+            File backupConv = new File(backup, "conversations");
+            if (!hasAnyFiles(backupConv)) {
                 return "no-backup";
             }
             File appData = appDataDir(ctx);
@@ -163,75 +154,70 @@ public final class ChatPersistence {
                 //noinspection ResultOfMethodCallIgnored
                 appData.mkdirs();
                 if (overwrite) {
-                    //noinspection ResultOfMethodCallIgnored
+                    // Remove stale SQLite WAL/SHM files before restoring so DB opens cleanly.
                     new File(appData, "conversation_summaries.db-wal").delete();
-                    //noinspection ResultOfMethodCallIgnored
                     new File(appData, "conversation_summaries.db-shm").delete();
                 }
                 for (String dirName : SYNC_DIRS) {
-                    DocumentFile srcDir = backup.findFile(dirName);
-                    if (srcDir != null && srcDir.isDirectory()) {
-                        restored += restoreDocTree(ctx, srcDir, new File(appData, dirName));
+                    File src = new File(backup, dirName);
+                    if (src.isDirectory()) {
+                        restored += copyTreeIncremental(src, new File(appData, dirName));
                     }
                 }
                 for (String fileName : SYNC_FILES) {
-                    DocumentFile srcFile = backup.findFile(fileName);
-                    if (srcFile != null && srcFile.isFile()) {
-                        if (copyDocToFileAtomic(ctx, srcFile, new File(appData, fileName))) {
+                    File src = new File(backup, fileName);
+                    if (src.isFile()) {
+                        if (copyFileAtomic(src, new File(appData, fileName))) {
                             restored++;
                         }
                     }
                 }
-                Log.i(TAG, "restored " + restored + " chat files via SAF");
+                Log.i(TAG, "restored " + restored + " chat files from " + backup);
                 return "ok: restored " + restored + " files";
             } catch (Exception e) {
-                Log.w(TAG, "SAF restore failed: " + e);
+                Log.w(TAG, "restore failed: " + e);
                 return "error: " + e.getMessage();
             }
         }
     }
 
-    /** Incrementally backs up local chat data to the user-selected SAF folder. */
+    /** Incrementally backs up local chat data to public Download/Antigravity/chats_backup. */
     static String backupNow(Context ctx) {
         synchronized (LOCK) {
-            if (!hasBackupFolder(ctx)) {
-                return "no-folder";
+            if (!ScratchRedirect.hasAccess(ctx)) {
+                return "no-access";
+            }
+            File backup = backupDir();
+            if (!ScratchRedirect.probeWritable(backup)) {
+                return "not-writable";
             }
             File appData = appDataDir(ctx);
             File localConv = new File(appData, "conversations");
             if (!hasAnyFiles(localConv)) {
                 return "nothing-to-backup";
             }
+            int copied = 0;
             try {
-                DocumentFile root = DocumentFile.fromTreeUri(ctx, getBackupTreeUri(ctx));
-                if (root == null || !root.canWrite()) return "not-writable";
-                DocumentFile backup = findOrCreateDir(root, BACKUP_SUBDIR);
-                if (backup == null) return "mkdir-failed";
-
-                int copied = 0;
                 for (String dirName : SYNC_DIRS) {
                     File src = new File(appData, dirName);
                     if (src.isDirectory()) {
-                        DocumentFile dstDir = findOrCreateDir(backup, dirName);
-                        if (dstDir != null) {
-                            copied += backupTreeToDoc(ctx, src, dstDir);
-                        }
+                        copied += copyTreeIncremental(src, new File(backup, dirName));
                     }
                 }
                 for (String fileName : SYNC_FILES) {
                     File src = new File(appData, fileName);
                     if (src.isFile()) {
-                        if (copyFileToDocIfChanged(ctx, src, backup, fileName)) {
+                        if (copyFileAtomic(src, new File(backup, fileName))) {
                             copied++;
                         }
                     }
                 }
                 if (copied > 0) {
-                    Log.i(TAG, "backed up " + copied + " updated chat files via SAF");
+                    Log.i(TAG, "backed up " + copied + " updated chat files");
                 }
                 return "ok: " + copied + " updated";
             } catch (Exception e) {
-                Log.w(TAG, "SAF backup failed: " + e);
+                Log.w(TAG, "backup failed: " + e);
                 return "error: " + e.getMessage();
             }
         }
@@ -255,13 +241,13 @@ public final class ChatPersistence {
         });
         scheduler.scheduleWithFixedDelay(() -> {
             try {
-                if (isEnabled(appCtx) && hasBackupFolder(appCtx)) {
+                if (isEnabled(appCtx)) {
                     backupNow(appCtx);
                 }
             } catch (Throwable t) {
                 Log.w(TAG, "periodic backup error: " + t);
             }
-        }, 30, 90, TimeUnit.SECONDS);
+        }, 30, 60, TimeUnit.SECONDS);
     }
 
     static synchronized void stopPeriodicBackup() {
@@ -284,56 +270,29 @@ public final class ChatPersistence {
         }
     }
 
-    /**
-     * Exports all chats into Download/Antigravity/antigravity-chats-YYYYMMdd-HHmm.zip
-     * using MediaStore.Downloads (API 29+, zero permissions) or selected SAF folder.
-     */
-    static String exportChatsToDownloadsZip(Context ctx) throws IOException {
+    /** Exports all chats & artifacts into a portable timestamped .zip in Download/Antigravity. */
+    static File exportChatsToZip(Context ctx) throws IOException {
         synchronized (LOCK) {
+            if (!ScratchRedirect.hasAccess(ctx)) {
+                throw new IOException("Нет доступа к памяти");
+            }
             File appData = appDataDir(ctx);
             if (!hasAnyFiles(new File(appData, "conversations"))) {
                 throw new IOException("Нет чатов для экспорта");
             }
+            File outDir = new File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "Antigravity");
+            //noinspection ResultOfMethodCallIgnored
+            outDir.mkdirs();
             String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
                     .format(new java.util.Date());
-            String fileName = "antigravity-chats-" + stamp + ".zip";
-            File tmpZip = new File(ctx.getCacheDir(), fileName);
-            try {
-                int added = zipDirectoryTree(appData, tmpZip);
-                if (added == 0) throw new IOException("Архив оказался пуст");
-
-                if (Build.VERSION.SDK_INT >= 29) {
-                    ContentValues cv = new ContentValues();
-                    cv.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
-                    cv.put(MediaStore.MediaColumns.MIME_TYPE, "application/zip");
-                    cv.put(MediaStore.MediaColumns.RELATIVE_PATH,
-                            Environment.DIRECTORY_DOWNLOADS + "/Antigravity");
-                    Uri uri = ctx.getContentResolver().insert(
-                            MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                    if (uri == null) throw new IOException("MediaStore insert failed");
-                    try (FileInputStream in = new FileInputStream(tmpZip);
-                         OutputStream out = ctx.getContentResolver().openOutputStream(uri)) {
-                        if (out == null) throw new IOException("openOutputStream failed");
-                        pumpStream(in, out);
-                    }
-                    return "Download/Antigravity/" + fileName;
-                }
-                if (hasBackupFolder(ctx)) {
-                    DocumentFile root = DocumentFile.fromTreeUri(ctx, getBackupTreeUri(ctx));
-                    DocumentFile doc = root != null ? root.createFile("application/zip", fileName) : null;
-                    if (doc == null) throw new IOException("Не удалось создать файл в SAF");
-                    try (FileInputStream in = new FileInputStream(tmpZip);
-                         OutputStream out = ctx.getContentResolver().openOutputStream(doc.getUri())) {
-                        if (out == null) throw new IOException("openOutputStream failed");
-                        pumpStream(in, out);
-                    }
-                    return (root.getName() != null ? root.getName() : "SAF") + "/" + fileName;
-                }
-                throw new IOException("Сначала выберите папку бэкапа");
-            } finally {
-                //noinspection ResultOfMethodCallIgnored
-                tmpZip.delete();
+            File outZip = new File(outDir, "antigravity-chats-" + stamp + ".zip");
+            int added = zipDirectoryTree(appData, outZip);
+            if (added == 0) {
+                throw new IOException("Архив оказался пуст");
             }
+            return outZip;
         }
     }
 
@@ -399,8 +358,12 @@ public final class ChatPersistence {
         ZipEntry entry = new ZipEntry(entryName);
         entry.setTime(f.lastModified());
         zos.putNextEntry(entry);
+        byte[] buf = new byte[32768];
         try (FileInputStream in = new FileInputStream(f)) {
-            pumpStream(in, zos);
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) zos.write(buf, 0, n);
+            }
         }
         zos.closeEntry();
     }
@@ -488,108 +451,6 @@ public final class ChatPersistence {
         }
     }
 
-    // ------------------------------------------------------------- SAF helpers
-
-    private static DocumentFile findOrCreateDir(DocumentFile parent, String name) {
-        DocumentFile existing = parent.findFile(name);
-        if (existing != null && existing.isDirectory()) return existing;
-        return parent.createDirectory(name);
-    }
-
-    private static int backupTreeToDoc(Context ctx, File srcDir, DocumentFile dstDir) throws IOException {
-        File[] children = srcDir.listFiles();
-        if (children == null) return 0;
-        int count = 0;
-        for (File child : children) {
-            String name = child.getName();
-            if (name.equals(".probe") || name.endsWith(".tmp")) continue;
-            if (child.isDirectory()) {
-                DocumentFile sub = findOrCreateDir(dstDir, name);
-                if (sub != null) count += backupTreeToDoc(ctx, child, sub);
-            } else if (child.isFile()) {
-                if (copyFileToDocIfChanged(ctx, child, dstDir, name)) count++;
-            }
-        }
-        return count;
-    }
-
-    private static boolean copyFileToDocIfChanged(Context ctx, File src, DocumentFile parentDir, String name)
-            throws IOException {
-        DocumentFile existing = parentDir.findFile(name);
-        if (existing != null && existing.isFile()
-                && existing.length() == src.length()
-                && Math.abs(existing.lastModified() - src.lastModified()) < 5000L) {
-            return false;
-        }
-        DocumentFile target = existing;
-        if (target == null || !target.isFile()) {
-            target = parentDir.createFile("application/octet-stream", name);
-        }
-        if (target == null) return false;
-        try (FileInputStream in = new FileInputStream(src);
-             OutputStream out = ctx.getContentResolver().openOutputStream(target.getUri(), "wt")) {
-            if (out == null) return false;
-            pumpStream(in, out);
-        }
-        return true;
-    }
-
-    private static int restoreDocTree(Context ctx, DocumentFile srcDir, File dstDir) throws IOException {
-        if (!dstDir.isDirectory() && !dstDir.mkdirs()) {
-            throw new IOException("mkdir failed: " + dstDir);
-        }
-        int count = 0;
-        for (DocumentFile child : srcDir.listFiles()) {
-            String name = child.getName();
-            if (name == null || name.equals(".probe") || name.endsWith(".tmp")) continue;
-            File dstChild = new File(dstDir, name);
-            if (child.isDirectory()) {
-                count += restoreDocTree(ctx, child, dstChild);
-            } else if (child.isFile()) {
-                if (copyDocToFileAtomic(ctx, child, dstChild)) count++;
-            }
-        }
-        return count;
-    }
-
-    private static boolean copyDocToFileAtomic(Context ctx, DocumentFile src, File dst) throws IOException {
-        File parent = dst.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            throw new IOException("mkdir failed: " + parent);
-        }
-        File tmp = new File(parent, dst.getName() + ".tmp");
-        try (InputStream in = ctx.getContentResolver().openInputStream(src.getUri());
-             FileOutputStream out = new FileOutputStream(tmp)) {
-            if (in == null) return false;
-            pumpStream(in, out);
-            out.flush();
-        } catch (IOException e) {
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
-            throw e;
-        }
-        if (!tmp.renameTo(dst)) {
-            //noinspection ResultOfMethodCallIgnored
-            dst.delete();
-            if (!tmp.renameTo(dst)) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-                throw new IOException("rename failed: " + dst);
-            }
-        }
-        return true;
-    }
-
-    // ------------------------------------------------------------- Local helpers
-
-    private static void pumpStream(InputStream in, OutputStream out) throws IOException {
-        byte[] buf = new byte[32768];
-        int n;
-        while ((n = in.read(buf)) >= 0) {
-            if (n > 0) out.write(buf, 0, n);
-        }
-    }
-
     private static void deleteRecursive(File f) {
         if (f == null || !f.exists()) return;
         if (f.isDirectory()) {
@@ -622,7 +483,9 @@ public final class ChatPersistence {
             if (child.isDirectory()) {
                 count += copyTreeIncremental(child, dstChild);
             } else if (child.isFile()) {
-                if (copyFileIfChanged(child, dstChild)) count++;
+                if (copyFileIfChanged(child, dstChild)) {
+                    count++;
+                }
             }
         }
         return count;
@@ -643,9 +506,13 @@ public final class ChatPersistence {
             throw new IOException("mkdir failed: " + parent);
         }
         File tmp = new File(parent, dst.getName() + ".tmp");
+        byte[] buf = new byte[32768];
         try (FileInputStream in = new FileInputStream(src);
              FileOutputStream out = new FileOutputStream(tmp)) {
-            pumpStream(in, out);
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) out.write(buf, 0, n);
+            }
             out.flush();
         } catch (IOException e) {
             //noinspection ResultOfMethodCallIgnored
@@ -655,6 +522,7 @@ public final class ChatPersistence {
         //noinspection ResultOfMethodCallIgnored
         tmp.setLastModified(src.lastModified());
         if (!tmp.renameTo(dst)) {
+            // Fallback for filesystems where renameTo over existing file fails
             //noinspection ResultOfMethodCallIgnored
             dst.delete();
             if (!tmp.renameTo(dst)) {
